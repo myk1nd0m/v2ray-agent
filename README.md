@@ -44,6 +44,22 @@ wget -P /root -N --no-check-certificate "https://raw.githubusercontent.com/myk1n
 vasma
 ```
 
+### VPNGate 链式出口使用
+
+脚本支持将 VPNGate 公共节点作为链式连接的末端出口（OpenVPN + 本地 SOCKS 桥接 + Xray/sing-box 分流路由）。
+
+1. 执行 `vasma` 打开管理菜单，选择 `11.分流工具 -> 8.VPNGate分流【链式出口】`。
+2. 选择 `1.选择VPNGate节点并设置为链式出口`（或 `2` 刷新后重选）。
+3. 按提示筛选节点：支持按 `国家`、`最小带宽(Mbps)`、`最大Ping(ms)`、`最小分数(纯净度/Score)` 筛选，并可按 `score/ping/speed` 排序。
+4. 选择节点后，脚本会自动安装/配置 OpenVPN 与本地桥接，并将其注册为链式出口（可选全部转发/目标匹配/默认出口）。
+5. 需要导出节点时，选择 `6.导出VPNGate节点订阅（订阅超链接）`，可按筛选条件导出；若已启用订阅服务，会生成可访问的订阅链接（同时生成本地明文/Base64/CSV 文件）。
+6. 使用 `3` 查看状态、`4` 测试出口、`5` 查看日志、`7` 停止/移除链式分流。
+
+说明：
+- VPNGate 节点为公共志愿者节点，稳定性/速度/隐私不保证，必要时可重新筛选更换。
+- “纯净度”以 VPNGate `Score` 作为参考，并同时展示 `LogType`（日志策略）辅助判断。
+- 链式出口启用后，相关节点名称会带 `VG-Chain`/`-VGChain` 标识，与普通直连节点区分。
+
 ### 安装Docker版
 ```
 wget -P /root -N --no-check-certificate "https://raw.githubusercontent.com/myk1nd0m/v2ray-agent/master/shell/docker_reality.sh" && chmod 700 /root/docker_reality.sh && /root/docker_reality.sh
