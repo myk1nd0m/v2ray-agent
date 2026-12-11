@@ -1287,14 +1287,14 @@ readConfigHostPathUUID() {
 showInstallStatus() {
     if [[ -n "${coreInstallType}" ]]; then
         if [[ "${coreInstallType}" == 1 ]]; then
-            if [[ -n $(pgrep -f "xray/xray") ]]; then
+            if ps -ef 2>/dev/null | grep "[x]ray/xray" | grep -v "vpngate/bridge.json" | grep -q .; then
                 echoContent yellow "\n核心: Xray-core[运行中]"
             else
                 echoContent yellow "\n核心: Xray-core[未运行]"
             fi
 
         elif [[ "${coreInstallType}" == 2 ]]; then
-            if [[ -n $(pgrep -f "sing-box/sing-box") ]]; then
+            if ps -ef 2>/dev/null | grep "[s]ing-box/sing-box" | grep -v "vpngate/bridge.json" | grep -q .; then
                 echoContent yellow "\n核心: sing-box[运行中]"
             else
                 echoContent yellow "\n核心: sing-box[未运行]"
@@ -3086,9 +3086,9 @@ updateXray() {
 checkGFWStatue() {
     readInstallType
     echoContent skyBlue "\n进度 $1/${totalProgress} : 验证服务启动状态"
-    if [[ "${coreInstallType}" == "1" ]] && [[ -n $(pgrep -f "xray/xray") ]]; then
+    if [[ "${coreInstallType}" == "1" ]] && ps -ef 2>/dev/null | grep "[x]ray/xray" | grep -v "vpngate/bridge.json" | grep -q .; then
         echoContent green " ---> 服务启动成功"
-    elif [[ "${coreInstallType}" == "2" ]] && [[ -n $(pgrep -f "sing-box/sing-box") ]]; then
+    elif [[ "${coreInstallType}" == "2" ]] && ps -ef 2>/dev/null | grep "[s]ing-box/sing-box" | grep -v "vpngate/bridge.json" | grep -q .; then
         echoContent green " ---> 服务启动成功"
     else
         echoContent red " ---> 服务启动失败，请检查终端是否有日志打印"
@@ -3238,33 +3238,52 @@ handleHysteria() {
 
 # 操作sing-box
 handleSingBox() {
-    if [[ -f "/etc/systemd/system/sing-box.service" ]]; then
-        if [[ -z $(pgrep -f "sing-box") ]] && [[ "$1" == "start" ]]; then
-            if [[ "${3:-}" == staged ]]; then
-                singBoxMergeConfig preserve || return 1
-            else
-                singBoxMergeConfig || return 1
-            fi
+    local _hasSbProc=false
+    if ps -ef 2>/dev/null | grep "[s]ing-box" | grep -v "vpngate/bridge.json" | grep -q .; then
+        _hasSbProc=true
+    fi
+    if [[ -n "${configPath}" ]] && [[ "$1" == "start" ]]; then
+        socks5OutboundRefreshXray || return 1
+    fi
+    # 合并配置
+    if [[ -f "/etc/v2ray-agent/sing-box/sing-box" ]] && [[ "${_hasSbProc}" == "true" ]] && [[ "$1" == "stop" ]]; then
+        singBoxMergeConfig
+    elif [[ -f "/etc/v2ray-agent/sing-box/sing-box" ]] && [[ "${_hasSbProc}" == "false" ]] && [[ "$1" == "start" ]]; then
+        if [[ "${3:-}" == "staged" && -f "/etc/v2ray-agent/sing-box/conf/config.json" ]]; then
+            :
+        else
+            singBoxMergeConfig
+        fi
+    fi
+    if [[ -n $(find /bin /usr/bin -name "systemctl") ]] && ls /etc/systemd/system/ | grep -q sing-box.service; then
+        if [[ "${_hasSbProc}" == "false" ]] && [[ "$1" == "start" ]]; then
             systemctl start sing-box.service
-        elif [[ -n $(pgrep -f "sing-box") ]] && [[ "$1" == "stop" ]]; then
+        elif [[ "${_hasSbProc}" == "true" ]] && [[ "$1" == "stop" ]]; then
             systemctl stop sing-box.service
         fi
-    elif [[ -f "/etc/init.d/sing-box" ]]; then
-        if [[ -z $(pgrep -f "sing-box") ]] && [[ "$1" == "start" ]]; then
-            if [[ "${3:-}" == staged ]]; then
+    elif [[ -f /etc/init.d/sing-box ]]; then
+        if [[ "${_hasSbProc}" == "false" ]] && [[ "$1" == "start" ]]; then
+            if [[ "${3:-}" == "staged" && -f "/etc/v2ray-agent/sing-box/conf/config.json" ]]; then
+                :
+            elif [[ "$1" == "start" && "${2:-}" == "transaction" ]]; then
                 singBoxMergeConfig preserve || return 1
             else
                 singBoxMergeConfig || return 1
             fi
             rc-service sing-box start
-        elif [[ -n $(pgrep -f "sing-box") ]] && [[ "$1" == "stop" ]]; then
+        elif [[ "${_hasSbProc}" == "true" ]] && [[ "$1" == "stop" ]]; then
             rc-service sing-box stop
         fi
     fi
     sleep 1
 
+    local _hasSbProcAfter=false
+    if ps -ef 2>/dev/null | grep "[s]ing-box" | grep -v "vpngate/bridge.json" | grep -q .; then
+        _hasSbProcAfter=true
+    fi
+
     if [[ "$1" == "start" ]]; then
-        if [[ -n $(pgrep -f "sing-box") ]]; then
+        if [[ "${_hasSbProcAfter}" == "true" ]]; then
             echoContent green " ---> sing-box启动成功"
         else
             echoContent red "sing-box启动失败"
@@ -3275,41 +3294,49 @@ handleSingBox() {
             exit 0
         fi
     elif [[ "$1" == "stop" ]]; then
-        if [[ -z $(pgrep -f "sing-box") ]]; then
+        if [[ "${_hasSbProcAfter}" == "false" ]]; then
             echoContent green " ---> sing-box关闭成功"
         else
             echoContent red " ---> sing-box关闭失败"
-            echoContent red "请手动执行【ps -ef|grep -v grep|grep sing-box|awk '{print \$2}'|xargs kill -9】"
+            echoContent red "请手动执行【ps -ef|grep -v grep|grep sing-box|grep -v vpngate/bridge.json|awk '{print \$2}'|xargs kill -9】"
             [[ "${2:-}" == "transaction" ]] && return 1
             exit 0
         fi
     fi
 }
-
 # 操作xray
 handleXray() {
     # SOCKS5 transactions already validated and published Xray fragments.
     if [[ "$1" == start && "${3:-}" != staged ]]; then
         socks5OutboundRefreshXray || return 1
     fi
+    local _hasXrayProc=false
+    if ps -ef 2>/dev/null | grep "[x]ray/xray" | grep -v "vpngate/bridge.json" | grep -q .; then
+        _hasXrayProc=true
+    fi
     if [[ -n $(find /bin /usr/bin -name "systemctl") ]] && [[ -n $(find /etc/systemd/system/ -name "xray.service") ]]; then
-        if [[ -z $(pgrep -f "xray/xray") ]] && [[ "$1" == "start" ]]; then
+        if [[ "${_hasXrayProc}" == "false" ]] && [[ "$1" == "start" ]]; then
             systemctl start xray.service
-        elif [[ -n $(pgrep -f "xray/xray") ]] && [[ "$1" == "stop" ]]; then
+        elif [[ "${_hasXrayProc}" == "true" ]] && [[ "$1" == "stop" ]]; then
             systemctl stop xray.service
         fi
     elif [[ -f "/etc/init.d/xray" ]]; then
-        if [[ -z $(pgrep -f "xray/xray") ]] && [[ "$1" == "start" ]]; then
+        if [[ "${_hasXrayProc}" == "false" ]] && [[ "$1" == "start" ]]; then
             rc-service xray start
-        elif [[ -n $(pgrep -f "xray/xray") ]] && [[ "$1" == "stop" ]]; then
+        elif [[ "${_hasXrayProc}" == "true" ]] && [[ "$1" == "stop" ]]; then
             rc-service xray stop
         fi
     fi
 
     sleep 0.8
 
+    local _hasXrayProcAfter=false
+    if ps -ef 2>/dev/null | grep "[x]ray/xray" | grep -v "vpngate/bridge.json" | grep -q .; then
+        _hasXrayProcAfter=true
+    fi
+
     if [[ "$1" == "start" ]]; then
-        if [[ -n $(pgrep -f "xray/xray") ]]; then
+        if [[ "${_hasXrayProcAfter}" == "true" ]]; then
             echoContent green " ---> Xray启动成功"
         else
             echoContent red "Xray启动失败"
@@ -3318,17 +3345,16 @@ handleXray() {
             exit 0
         fi
     elif [[ "$1" == "stop" ]]; then
-        if [[ -z $(pgrep -f "xray/xray") ]]; then
+        if [[ "${_hasXrayProcAfter}" == "false" ]]; then
             echoContent green " ---> Xray关闭成功"
         else
             echoContent red "xray关闭失败"
-            echoContent red "请手动执行【ps -ef|grep -v grep|grep xray|awk '{print \$2}'|xargs kill -9】"
+            echoContent red "请手动执行【ps -ef|grep -v grep|grep xray|grep -v vpngate/bridge.json|awk '{print \$2}'|xargs kill -9】"
             [[ "${2:-}" == "transaction" ]] && return 1
             exit 0
         fi
     fi
 }
-
 # 读取Xray用户数据并初始化
 initXrayClients() {
     local type=",${1:-},"
