@@ -18,7 +18,7 @@ An installation and management script for Xray-core and sing-box, with regular h
 *   **TLS and Reality:** TLS protocols can use acme.sh for automatic certificate issuance and renewal; Reality supports deployment without a domain.
 *   **Easy Management:** Provides menus for users, configurations, core versions, logs, and certificates, with QR codes and client node output.
 *   **Subscription Support:** Generates and manages subscription links, including remote subscription configuration.
-*   **Traffic Routing:** Provides WARP/WireGuard (IPv4/IPv6), IPv6, SOCKS5, DNS, VMess+WS, and SNI reverse-proxy routing.
+*   **Traffic Routing:** Provides WARP/WireGuard (IPv4/IPv6), IPv6, SOCKS5, DNS, VMess+WS, and SNI reverse-proxy routing, plus VPNGate public nodes as chain exits (filterable by country, bandwidth, purity/score, and ping).
 *   **Network Policy Management:** Supports Hysteria2 port hopping, domain blacklists, and BT/P2P download restrictions.
 *   **Docker Reality:** Runs VLESS-Reality in Docker without a domain, with Vision, XHTTP, or combined modes and both interactive and CLI operation.
 *   **For more content, please visit the [Official Website](https://www.v2ray-agent.com/categories/jiao-cheng), [Backup](https://www.592083.com/categories/jiao-cheng)**
