@@ -9551,14 +9551,76 @@ vpngateDisplayList() {
     local total
     total=$(wc -l < "$file" | tr -d ' ')
     if (( total > limit )); then
-        echoContent yellow " ---> 仅显示前 ${limit} 条，共 ${total} 条匹配结果。可收紧/调整筛选条件。"
+        echoContent yellow " ---> 仅显示前 ${limit} 条，共 ${total} 条匹配结果。可收紧/调整筛选条件或增大条数。"
     else
         echoContent green " ---> 共 ${total} 条匹配结果"
     fi
     return 0
 }
 
-# 交互筛选：国家/最小带宽/最大Ping/最小分数(纯净度)/排序
+vpngateApplyFilterLine() {
+    # 一行内设置多个筛选条件，格式: c=JP s=10 p=200 q=10000 o=score n=30
+    local line=$1
+    local token key value
+    for token in $line; do
+        key=${token%%=*}
+        value=${token#*=}
+        if [[ "$token" != *"="* ]]; then
+            # 兼容简写：纯国家代码
+            if [[ "$token" =~ ^[A-Za-z]{2}$ ]]; then
+                key="c"
+                value="$token"
+            else
+                continue
+            fi
+        fi
+        case "$key" in
+        c|country) country=$(echo "$value" | tr '[:lower:]' '[:upper:]' | tr -cd 'A-Z') ;;
+        s|speed|bw) minSpeed=$(echo "$value" | tr -cd '0-9.') ;;
+        p|ping) maxPing=$(echo "$value" | tr -cd '0-9') ;;
+        q|score|purity) minScore=$(echo "$value" | tr -cd '0-9') ;;
+        o|sort) sortBy=$(echo "$value" | tr -cd 'a-z'); case "$sortBy" in speed|ping|score) ;; *) sortBy="score" ;; esac ;;
+        n|limit|num) limit=$(echo "$value" | tr -cd '0-9'); [[ -z "$limit" ]] && limit=30; (( limit < 1 )) && limit=1; (( limit > 500 )) && limit=500 ;;
+        r|refresh) vgRefreshRequested=true ;;
+        esac
+    done
+}
+
+vpngateParseSelection() {
+    # 支持: all / 回车默认全选 / 1,2,3 / 1-5 / 混合
+    local input=$1 max=$2
+    local token a b i
+    if [[ -z "$input" || "$input" == "all" || "$input" == "a" || "$input" == "*" ]]; then
+        seq 1 "$max"
+        return 0
+    fi
+    local IFS=',， '
+    for token in $input; do
+        token=$(echo "$token" | tr -d '[:space:]')
+        [[ -z "$token" ]] && continue
+        if [[ "$token" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+            a=${BASH_REMATCH[1]}
+            b=${BASH_REMATCH[2]}
+            if (( a > b )); then local t=$a; a=$b; b=$t; fi
+            for ((i=a; i<=b; i++)); do
+                (( i >= 1 && i <= max )) && echo "$i"
+            done
+        elif [[ "$token" =~ ^[0-9]+$ ]]; then
+            (( token >= 1 && token <= max )) && echo "$token"
+        fi
+    done | awk '!seen[$0]++'
+}
+
+vpngateRowsBySelection() {
+    local filtered=$1 selection=$2
+    local idx
+    while IFS= read -r idx; do
+        [[ -n "$idx" ]] || continue
+        sed -n "${idx}p" "$filtered"
+    done <<< "$selection"
+}
+
+# 交互筛选：国家/最小带宽/最大Ping/最小分数(纯净度)/排序（支持一行多条件）
 vpngateFilterMenu() {
     vpngateInit || return 1
     vpngateFetchList "${1:-false}" || return 1
@@ -9586,89 +9648,104 @@ vpngateFilterMenu() {
         esac
         rm -f "${filtered}.tmp"
 
+        local totalFiltered
+        totalFiltered=$(wc -l < "$filtered" | tr -d ' ')
+
         echoContent skyBlue "\n===================== VPNGate 节点筛选 ====================="
-        echoContent yellow "当前筛选条件："
-        echoContent green "  国家: ${country:-全部} | 最小带宽(Mbps): ${minSpeed:-不限} | 最大Ping(ms): ${maxPing:-不限} | 最小分数(纯净度): ${minScore:-不限} | 排序: ${sortBy} | 显示条数: ${limit}"
+        echoContent yellow "当前筛选条件(一行可同时设置多个)："
+        echoContent green "  c(国家)=${country:-全部}  s(最小带宽Mbps)=${minSpeed:-0}  p(最大Ping)=${maxPing:-不限}  q(最小分数/纯净度)=${minScore:-0}  o(排序)=${sortBy}  n(显示条数)=${limit}"
+        echoContent yellow "示例: c=JP s=10 p=200 q=10000 o=score n=30   (可只写部分，如: c=JP p=150)"
         echo
         vpngateDisplayList "$filtered" "$limit" || true
         echo
-        echoContent yellow "1.按国家筛选      2.按最小带宽筛选(Mbps)"
-        echoContent yellow "3.按最大Ping筛选  4.按最小分数(纯净度)筛选"
-        echoContent yellow "5.设置排序(score/ping/speed)"
-        echoContent yellow "6.设置显示条数    7.刷新节点列表"
-        echoContent yellow "8.选择节点并继续  9.清空筛选条件"
-        echoContent yellow "0.返回"
-        read -r -p "请选择:" vgChoice
-        case "$vgChoice" in
-        1)
-            read -r -p "请输入国家代码(如 JP/US/KR，留空表示全部):" country
-            country=$(echo "$country" | tr '[:lower:]' '[:upper:]' | tr -cd 'A-Z')
-            ;;
-        2)
-            read -r -p "请输入最小带宽 Mbps(如 5，留空不限):" minSpeed
-            minSpeed=$(echo "$minSpeed" | tr -cd '0-9.')
-            ;;
-        3)
-            read -r -p "请输入最大Ping ms(如 150，留空不限):" maxPing
-            maxPing=$(echo "$maxPing" | tr -cd '0-9')
-            ;;
-        4)
-            echoContent yellow "提示：分数(Score)越高通常越稳定/纯净；也可结合日志字段(LogType)判断。"
-            read -r -p "请输入最小分数(如 10000，留空不限):" minScore
-            minScore=$(echo "$minScore" | tr -cd '0-9')
-            ;;
-        5)
-            read -r -p "排序方式 [score/ping/speed] (默认score):" sortBy
-            case "$sortBy" in speed|ping|score) ;; *) sortBy="score" ;; esac
-            ;;
-        6)
-            read -r -p "显示条数(默认30):" limit
-            limit=$(echo "$limit" | tr -cd '0-9')
-            [[ -z "$limit" ]] && limit=30
-            (( limit < 1 )) && limit=1
-            (( limit > 200 )) && limit=200
-            ;;
-        7)
-            rm -f "$filtered"
-            vpngateFetchList true
-            filtered=$(mktemp)
-            ;;
-        8)
-            local pick
-            read -r -p "请输入要选择的序号:" pick
-            pick=$(echo "$pick" | tr -cd '0-9')
-            if [[ -z "$pick" ]]; then
-                echoContent red " ---> 输入无效"
-                continue
-            fi
-            local selectedRow
-            selectedRow=$(sed -n "${pick}p" "$filtered")
-            if [[ -z "$selectedRow" ]]; then
-                echoContent red " ---> 序号超出范围"
-                continue
-            fi
-            printf '%s\n' "$selectedRow" > "$vgSelected"
-            chmod 600 "$vgSelected"
-            rm -f "$filtered"
-            echoContent green " ---> 已选择节点"
-            return 0
-            ;;
-        9)
-            country=""
-            minSpeed=""
-            maxPing=""
-            minScore=""
-            sortBy="score"
-            limit=30
-            ;;
+        echoContent yellow "输入：回车=全选当前列表 | 直接输入筛选条件(如 c=JP p=150) | 序号(1,2,3/1-5) | r=刷新 | 0=返回"
+        read -r -p "请输入:" vgAction
+
+        local doSelect=false
+        case "$vgAction" in
         0)
             rm -f "$filtered"
             return 1
             ;;
+        r|R)
+            rm -f "$filtered"
+            vpngateFetchList true
+            filtered=$(mktemp)
+            continue
+            ;;
+        ""|a|A|all)
+            doSelect=true
+            vgAction=""
+            ;;
+        f|F)
+            local filterLine
+            echoContent yellow "请输入筛选条件(一行多个，示例: c=JP s=10 p=200 q=10000 o=score n=30；留空不改):"
+            read -r -p "> " filterLine
+            if [[ -n "$filterLine" ]]; then
+                local vgRefreshRequested=false
+                filterLine=$(echo "$filterLine" | tr ',' ' ')
+                vpngateApplyFilterLine "$filterLine"
+                if [[ "$vgRefreshRequested" == "true" ]]; then
+                    rm -f "$filtered"
+                    vpngateFetchList true
+                    filtered=$(mktemp)
+                fi
+            fi
+            continue
+            ;;
         *)
-            echoContent red " ---> 选择错误"
+            # 包含 "=" 或字母键值对：视为筛选条件（可一行设置多个）
+            if [[ "$vgAction" == *"="* ]]; then
+                local vgRefreshRequested=false
+                local filterLine="$vgAction"
+                filterLine=$(echo "$filterLine" | tr ',' ' ')
+                vpngateApplyFilterLine "$filterLine"
+                if [[ "$vgRefreshRequested" == "true" ]]; then
+                    rm -f "$filtered"
+                    vpngateFetchList true
+                    filtered=$(mktemp)
+                fi
+                continue
+            fi
+            # 否则视为序号选择
+            doSelect=true
             ;;
         esac
+
+        if [[ "$doSelect" == "true" ]]; then
+            local shownCount pickInput selection selectedRows
+            shownCount=$(wc -l < "$filtered" | tr -d ' ')
+            if (( shownCount <= 0 )); then
+                echoContent red " ---> 没有可选节点，请先调整筛选条件"
+                continue
+            fi
+            if (( shownCount > limit )); then
+                shownCount=$limit
+            fi
+            pickInput="$vgAction"
+            if [[ -n "$pickInput" ]]; then
+                echoContent yellow " ---> 将按输入序号选择: ${pickInput}"
+            else
+                echoContent yellow " ---> 默认全选当前显示的 ${shownCount} 个节点"
+            fi
+            selection=$(vpngateParseSelection "$pickInput" "$shownCount")
+            if [[ -z "$selection" ]]; then
+                echoContent red " ---> 未选择有效序号"
+                continue
+            fi
+            selectedRows=$(vpngateRowsBySelection "$filtered" "$selection")
+            if [[ -z "$selectedRows" ]]; then
+                echoContent red " ---> 选择结果为空"
+                continue
+            fi
+            printf '%s\n' "$selectedRows" > "$vgSelected"
+            chmod 600 "$vgSelected"
+            local selectedCount
+            selectedCount=$(wc -l < "$vgSelected" | tr -d ' ')
+            rm -f "$filtered"
+            echoContent green " ---> 已选择 ${selectedCount} 个节点(将按顺序自动测试/自动切换)"
+            return 0
+        fi
     done
 }
 
@@ -9704,8 +9781,9 @@ vpngatePatchOvpn() {
     local tmp
     tmp=$(mktemp)
     awk '
-    BEGIN{print "auth-user-pass /etc/v2ray-agent/vpngate/auth.txt"; print "dev tunvpngate"; print "dev-type tun"; print "route-nopull"; print "pull-filter ignore \"redirect-gateway\""; print "pull-filter ignore \"dhcp-option DNS\""; print "pull-filter ignore \"dhcp-option DOMAIN\""; print "connect-retry 5 10"; print "connect-timeout 15"; print "resolv-retry infinite"; print "nobind"; print "persist-key"; print "persist-tun"; print "verb 3"}
+    BEGIN{print "auth-user-pass /etc/v2ray-agent/vpngate/auth.txt"; print "dev tunvpngate"; print "dev-type tun"; print "route-nopull"; print "pull-filter ignore \"redirect-gateway\""; print "pull-filter ignore \"dhcp-option DNS\""; print "pull-filter ignore \"dhcp-option DOMAIN\""; print "connect-retry 5 10"; print "connect-timeout 15"; print "resolv-retry infinite"; print "nobind"; print "persist-key"; print "persist-tun"; print "auth-nocache"; print "verb 3"}
     /^auth-user-pass/{next}
+    /^auth-nocache/{next}
     /^dev[[:space:]]/{next}
     /^route-nopull/{next}
     /^pull-filter[[:space:]]+ignore[[:space:]]+"redirect-gateway"/{next}
@@ -9713,6 +9791,7 @@ vpngatePatchOvpn() {
     /^up[[:space:]]/{next}
     /^down[[:space:]]/{next}
     /^log[[:space:]]/{next}
+    /^verb[[:space:]]/{next}
     {print}
     ' "$vgOvpn" > "$tmp"
     # 兼容部分服务端 cipher/data-ciphers
@@ -9804,14 +9883,16 @@ vpngateWriteBridgeConfig() {
     if [[ "$binType" == "sing-box" ]]; then
         cat > "$vgBridgeConfig" <<EOF
 {
-  "log": {"level": "info", "timestamp": true},
+  "log": {
+    "level": "warn",
+    "timestamp": true
+  },
   "inbounds": [
     {
       "type": "socks",
-      "tag": "vg_in",
+      "tag": "vg-in",
       "listen": "127.0.0.1",
-      "listen_port": ${port},
-      "sniff": false
+      "listen_port": ${port}
     }
   ],
   "outbounds": [
@@ -9829,14 +9910,18 @@ EOF
     else
         cat > "$vgBridgeConfig" <<EOF
 {
-  "log": {"loglevel": "warning"},
+  "log": {
+    "loglevel": "warning",
+    "access": "${vgBridgeLog}",
+    "error": "${vgBridgeLog}"
+  },
   "inbounds": [
     {
       "listen": "127.0.0.1",
       "port": ${port},
       "protocol": "socks",
       "settings": {"udp": true},
-      "tag": "vg_in"
+      "tag": "vg-in"
     }
   ],
   "outbounds": [
@@ -9939,7 +10024,7 @@ Wants=vpngate-openvpn.service
 [Service]
 Type=simple
 ExecStartPre=/bin/sh -c 'for i in $(seq 1 30); do ip link show tunvpngate >/dev/null 2>&1 && exit 0; sleep 1; done; echo "tunvpngate not ready" >&2; exit 1'
-ExecStart=${startCmd}
+ExecStart=/bin/sh -c 'exec ${startCmd} >> ${vgBridgeLog} 2>&1'
 Restart=always
 RestartSec=5
 LimitNOFILE=65536
@@ -9985,24 +10070,48 @@ vpngateStartBridge() {
         rc-service vpngate-openvpn restart >/dev/null 2>&1 || rc-service vpngate-openvpn start >/dev/null 2>&1 || return 1
         # 等待tun
         local i
-        for i in $(seq 1 20); do
+        for i in $(seq 1 25); do
             if ip link show "${vgTun}" >/dev/null 2>&1; then
                 break
             fi
             sleep 1
         done
-        rc-service vpngate-bridge restart >/dev/null 2>&1 || rc-service vpngate-bridge start >/dev/null 2>&1 || return 1
+        if ! ip link show "${vgTun}" >/dev/null 2>&1; then
+            echoContent red " ---> OpenVPN 已启动但 ${vgTun} 未出现，请检查 ${vgLog}"
+            return 1
+        fi
+        rc-service vpngate-bridge restart >/dev/null 2>&1 || rc-service vpngate-bridge start >/dev/null 2>&1 || return 2
     else
         systemctl daemon-reload >/dev/null 2>&1 || true
         systemctl restart vpngate-openvpn.service >/dev/null 2>&1 || return 1
         local i
-        for i in $(seq 1 20); do
+        for i in $(seq 1 25); do
             if ip link show "${vgTun}" >/dev/null 2>&1; then
                 break
             fi
             sleep 1
         done
-        systemctl restart vpngate-bridge.service >/dev/null 2>&1 || return 1
+        if ! ip link show "${vgTun}" >/dev/null 2>&1; then
+            echoContent red " ---> OpenVPN 已启动但 ${vgTun} 未出现，请检查 ${vgLog}"
+            echoContent yellow " ---> 最近日志："
+            tail -n 20 "${vgLog}" 2>/dev/null || true
+            return 1
+        fi
+        systemctl restart vpngate-bridge.service >/dev/null 2>&1 || true
+        sleep 2
+        if ! systemctl is-active --quiet vpngate-bridge.service >/dev/null 2>&1; then
+            # 再给一次机会：检查端口是否实际已监听
+            local _vgPort
+            _vgPort=$(cat "${vgBridgePortFile}" 2>/dev/null | tr -cd '0-9')
+            if [[ -n "${_vgPort}" ]] && ss -ltn 2>/dev/null | awk '{print $4}' | grep -q ":${_vgPort}$"; then
+                return 0
+            fi
+            echoContent red " ---> SOCKS桥接启动失败，请检查 ${vgBridgeLog}"
+            echoContent yellow " ---> 最近日志："
+            tail -n 30 "${vgBridgeLog}" 2>/dev/null || true
+            systemctl status vpngate-bridge.service --no-pager -l 2>/dev/null | tail -n 20 || true
+            return 2
+        fi
     fi
     return 0
 }
@@ -10029,12 +10138,70 @@ vpngateTestChain() {
     if [[ -z "$result" ]]; then
         result=$(curl --socks5-hostname "127.0.0.1:${port}" --connect-timeout 10 --max-time 20 -sS "http://ifconfig.me" 2>/dev/null) || true
     fi
+    if [[ -z "$result" ]]; then
+        result=$(curl --socks5-hostname "127.0.0.1:${port}" --connect-timeout 10 --max-time 20 -sS "https://ipinfo.io/ip" 2>/dev/null) || true
+    fi
     exitIP=$(printf '%s' "$result" | tr -d '\r\n ' | grep -Eo '([0-9]{1,3}\.){3}[0-9]{1,3}|([0-9a-fA-F:]+:+)+[0-9a-fA-F]+' | head -1)
     if [[ -n "$exitIP" ]]; then
         echoContent green " ---> 链式出口IP: ${exitIP}"
         return 0
     fi
-    echoContent yellow " ---> 出口测试未返回IP（可能目标站点不可达），但隧道/桥接已启动"
+    echoContent yellow " ---> 出口测试未返回IP（可能目标站点不可达或出口不可用）"
+    return 1
+}
+
+vpngateProbeCandidate() {
+    local row=$1
+    local b64 host port proto ip
+    ip=$(vpngateSelectRowField "$row" 2)
+    b64=$(vpngateSelectRowField "$row" 15)
+    host="$ip"
+    port="443"
+    proto="tcp"
+    if [[ -n "$b64" ]]; then
+        local decoded remoteLine protoLine
+        decoded=$(printf '%s' "$b64" | tr -d '\r\n ' | base64 -d 2>/dev/null | tr -d '\r')
+        remoteLine=$(printf '%s\n' "$decoded" | awk '/^remote /{print $2" "$3; exit}')
+        if [[ -n "$remoteLine" ]]; then
+            host=$(echo "$remoteLine" | awk '{print $1}')
+            port=$(echo "$remoteLine" | awk '{print $2}')
+            [[ -z "$port" ]] && port=443
+        fi
+        protoLine=$(printf '%s\n' "$decoded" | awk '/^proto /{print $2; exit}')
+        if [[ -n "$protoLine" ]]; then
+            proto=$(echo "$protoLine" | awk '{print $1}')
+        fi
+    fi
+
+    # TCP 节点：测试端口连通性
+    if [[ "$proto" == tcp* ]]; then
+        if command -v timeout >/dev/null 2>&1; then
+            if timeout 5 bash -c ">/dev/tcp/${host}/${port}" >/dev/null 2>&1; then
+                return 0
+            fi
+        elif command -v nc >/dev/null 2>&1; then
+            if nc -w 5 -z "$host" "$port" >/dev/null 2>&1; then
+                return 0
+            fi
+        else
+            # 无检测工具时保守放行
+            return 0
+        fi
+        # 主机名失败时尝试IP
+        if [[ "$host" != "$ip" && -n "$ip" ]]; then
+            if command -v timeout >/dev/null 2>&1; then
+                timeout 5 bash -c ">/dev/tcp/${ip}/${port}" >/dev/null 2>&1 && return 0
+            elif command -v nc >/dev/null 2>&1; then
+                nc -w 5 -z "$ip" "$port" >/dev/null 2>&1 && return 0
+            fi
+        fi
+        return 1
+    fi
+
+    # UDP 节点：无法可靠做端口握手测试，使用 ping/保守放行
+    if command -v ping >/dev/null 2>&1; then
+        ping -c 1 -W 2 "$ip" >/dev/null 2>&1 && return 0
+    fi
     return 0
 }
 
@@ -10292,54 +10459,101 @@ vpngateSetupChain() {
     vpngateInit || return 1
     vpngateFilterMenu "${1:-false}" || return 0
 
-    local row
-    row=$(cat "$vgSelected")
-    [[ -n "$row" ]] || return 1
+    local -a candidates=()
+    local line
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ -n "$line" ]] && candidates+=("$line")
+    done < "$vgSelected"
+    if (( ${#candidates[@]} == 0 )); then
+        echoContent red " ---> 未选择任何节点"
+        return 1
+    fi
 
-    echoContent skyBlue "\n ---> 已选择VPNGate节点："
-    local country ip ping speed score logType
-    country=$(vpngateSelectRowField "$row" 7)
-    ip=$(vpngateSelectRowField "$row" 2)
-    ping=$(vpngateSelectRowField "$row" 4)
-    speed=$(vpngateSelectRowField "$row" 5)
-    score=$(vpngateSelectRowField "$row" 3)
-    logType=$(vpngateSelectRowField "$row" 12)
-    echoContent green "  国家: ${country}  IP: ${ip}  Ping: ${ping}ms  带宽: $(vpngateSpeedMbps "$speed")Mbps  分数: ${score}  日志: ${logType}"
-
-    vpngateDecodeSelected || return 1
-    vpngatePatchOvpn || return 1
-    vpngateInstallOpenVPN || return 1
+    echoContent skyBlue "\n ---> 已选择 ${#candidates[@]} 个VPNGate候选节点（将自动测试并按顺序尝试）"
 
     local binType port
     binType=$(vpngateEnsureBridgeBinary) || return 1
     port=$(vpngatePickBridgePort 31289)
 
-    vpngateWriteBridgeConfig "$port" "$binType" || return 1
-    vpngateInstallServices "$port" "$binType" || return 1
+    local idx=0 ok=false
+    local row country ip ping speed score logType
+    for row in "${candidates[@]}"; do
+        idx=$((idx+1))
+        country=$(vpngateSelectRowField "$row" 7)
+        ip=$(vpngateSelectRowField "$row" 2)
+        ping=$(vpngateSelectRowField "$row" 4)
+        speed=$(vpngateSelectRowField "$row" 5)
+        score=$(vpngateSelectRowField "$row" 3)
+        logType=$(vpngateSelectRowField "$row" 12)
+        echoContent skyBlue "\n ---> [${idx}/${#candidates[@]}] 尝试节点: ${country} ${ip} Ping:${ping}ms 带宽:$(vpngateSpeedMbps "$speed")Mbps 分数:${score} 日志:${logType}"
 
-    echoContent skyBlue " ---> 正在启动 OpenVPN + 本地SOCKS桥接..."
-    vpngateStopBridge
-    vpngateStartBridge || {
-        echoContent red " ---> 启动失败，请检查日志: ${vgLog} 与 ${vgBridgeLog}"
+        # 快速连通性测试（自动排除明显不可达节点）
+        echoContent yellow " ---> 正在测试节点连通性..."
+        if ! vpngateProbeCandidate "$row"; then
+            echoContent yellow " ---> 节点 ${ip} 连通性测试失败，自动跳过"
+            continue
+        fi
+        echoContent green " ---> 连通性测试通过"
+
+        # 写入当前候选并尝试建立链路
+        printf '%s\n' "$row" > "$vgSelected"
+        chmod 600 "$vgSelected"
+
+        vpngateDecodeSelected || { echoContent yellow " ---> 配置解码失败，跳过"; continue; }
+        vpngatePatchOvpn || { echoContent yellow " ---> 配置处理失败，跳过"; continue; }
+        vpngateInstallOpenVPN || return 1
+
+        vpngateWriteBridgeConfig "$port" "$binType" || { echoContent yellow " ---> 桥接配置生成失败，跳过"; continue; }
+        vpngateInstallServices "$port" "$binType" || { echoContent yellow " ---> 服务安装失败，跳过"; continue; }
+
+        echoContent skyBlue " ---> 正在启动 OpenVPN + 本地SOCKS桥接..."
+        vpngateStopBridge
+        if ! vpngateStartBridge; then
+            echoContent yellow " ---> 节点 ${ip} 启动失败，自动尝试下一个"
+            vpngateStopBridge
+            continue
+        fi
+
+        sleep 2
+        if ! vpngateCheckBridge "$port"; then
+            echoContent yellow " ---> 节点 ${ip} 桥接检查失败，自动尝试下一个"
+            echoContent yellow " ---> 可查看日志: tail -n 50 ${vgLog}"
+            echoContent yellow " ---> 可查看日志: tail -n 50 ${vgBridgeLog}"
+            vpngateStopBridge
+            continue
+        fi
+
+        # 实际出口测试（失败也允许继续，但优先尝试下一个节点）
+        local _vgTestOk=false
+        if vpngateTestChain "$port"; then
+            _vgTestOk=true
+        fi
+        if [[ "${_vgTestOk}" != "true" && ${#candidates[@]} -gt 1 ]]; then
+            echoContent yellow " ---> 节点 ${ip} 出口测试失败，自动尝试下一个"
+            vpngateStopBridge
+            continue
+        fi
+
+        # 注册到 socks5Outbound 作为链式末端
+        if vpngateRegisterToSocks5 "$row" "$port"; then
+            ok=true
+            break
+        fi
+
+        echoContent yellow " ---> 节点 ${ip} 注册路由失败，自动尝试下一个"
+        vpngateStopBridge
+    done
+
+    if [[ "$ok" != "true" ]]; then
+        echoContent red " ---> 所有候选VPNGate节点均不可用，请重新筛选/选择"
+        echoContent yellow " ---> 可查看日志: tail -n 50 ${vgLog}"
+        echoContent yellow " ---> 可查看日志: tail -n 50 ${vgBridgeLog}"
         return 1
-    }
-
-    sleep 2
-    vpngateCheckBridge "$port" || {
-        echoContent yellow " ---> 可尝试查看日志: tail -n 50 ${vgLog}"
-        echoContent yellow " ---> 可尝试查看日志: tail -n 50 ${vgBridgeLog}"
-        return 1
-    }
-
-    vpngateTestChain "$port" || true
-
-    # 注册到 socks5Outbound 作为链式末端
-    vpngateRegisterToSocks5 "$row" "$port" || return 1
+    fi
 
     echoContent green "\n ---> VPNGate链式连接设置完成"
-    echoContent yellow " ---> 注意：VPNGate为公共志愿节点，稳定性/速度/隐私不可保证；如连接失败请重新选择节点。"
+    echoContent yellow " ---> 注意：VPNGate为公共志愿者节点，稳定性/速度/隐私不可保证；如连接失败可重新选择节点。"
 }
-
 vpngateStopAndRemove() {
     vpngateInit || return 1
     vpngateStopBridge
