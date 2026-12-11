@@ -9423,6 +9423,7 @@ vpngatePaths() {
     vgCache="$vgRoot/servers.csv"
     vgMeta="$vgRoot/servers.meta"
     vgSelected="$vgRoot/selected.csvrow"
+    vgCandidates="$vgRoot/candidates.csvrow"
     vgOvpn="$vgRoot/vpngate.ovpn"
     vgAuth="$vgRoot/auth.txt"
     vgLog="$vgRoot/openvpn.log"
@@ -10483,6 +10484,10 @@ vpngateSetupChain() {
     fi
 
     echoContent skyBlue "\n ---> 已选择 ${#candidates[@]} 个VPNGate候选节点（将自动测试并按顺序尝试）"
+    # 保存候选列表，供后续自动切换
+    : > "$vgCandidates"
+    for line in "${candidates[@]}"; do printf '%s\n' "$line" >> "$vgCandidates"; done
+    chmod 600 "$vgCandidates"
 
     local binType port
     binType=$(vpngateEnsureBridgeBinary) || return 1
@@ -10564,8 +10569,15 @@ vpngateSetupChain() {
         return 1
     fi
 
-    echoContent green "\n ---> VPNGate链式连接设置完成"
-    echoContent yellow " ---> 注意：VPNGate为公共志愿者节点，稳定性/速度/隐私不可保证；如连接失败可重新选择节点。"
+    # 记录候选索引
+    if [[ -f "$vgState" ]]; then
+        local _tmpState
+        _tmpState=$(mktemp)
+        jq --argjson idx "${idx}" --argjson total "${#candidates[@]}" '. + {candidate_index:$idx,candidate_total:$total}' "$vgState" > "$_tmpState" 2>/dev/null && mv "$_tmpState" "$vgState" || rm -f "$_tmpState"
+    fi
+
+    echoContent green "\n ---> VPNGate链式连接设置完成（当前第 ${idx}/${#candidates[@]} 个候选）"
+    echoContent yellow " ---> 注意：VPNGate为公共志愿者节点，稳定性/速度/隐私不可保证；可在菜单中使用“切换下一个节点/自动故障切换”。"
 }
 vpngateStopAndRemove() {
     vpngateInit || return 1
@@ -10780,6 +10792,117 @@ vpngateViewLogs() {
     esac
 }
 
+vpngateSwitchNext() {
+    vpngateInit || return 1
+    if [[ ! -s "$vgCandidates" ]]; then
+        echoContent red " ---> 没有候选节点列表，请先在菜单中选择并设置VPNGate节点"
+        return 1
+    fi
+
+    local -a candidates=()
+    local line
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ -n "$line" ]] && candidates+=("$line")
+    done < "$vgCandidates"
+    if (( ${#candidates[@]} == 0 )); then
+        echoContent red " ---> 候选节点列表为空"
+        return 1
+    fi
+
+    local currentIndex=0
+    if [[ -f "$vgState" ]]; then
+        currentIndex=$(jq -r '.candidate_index // 0' "$vgState" 2>/dev/null)
+        [[ "$currentIndex" =~ ^[0-9]+$ ]] || currentIndex=0
+    fi
+
+    local binType port
+    binType=$(vpngateEnsureBridgeBinary) || return 1
+    port=$(vpngatePickBridgePort 31289)
+
+    local total=${#candidates[@]}
+    local tries=0 i idx row
+    for ((tries=1; tries<=total; tries++)); do
+        idx=$(( (currentIndex + tries - 1) % total + 1 ))
+        row="${candidates[$((idx-1))]}"
+        [[ -n "$row" ]] || continue
+
+        local country ip ping speed score logType
+        country=$(vpngateSelectRowField "$row" 7)
+        ip=$(vpngateSelectRowField "$row" 2)
+        ping=$(vpngateSelectRowField "$row" 4)
+        speed=$(vpngateSelectRowField "$row" 5)
+        score=$(vpngateSelectRowField "$row" 3)
+        logType=$(vpngateSelectRowField "$row" 12)
+        echoContent skyBlue "\n ---> [切换 ${tries}/${total}] 尝试节点: ${country} ${ip} Ping:${ping}ms 带宽:$(vpngateSpeedMbps "$speed")Mbps 分数:${score}"
+
+        echoContent yellow " ---> 正在测试节点连通性..."
+        if ! vpngateProbeCandidate "$row"; then
+            echoContent yellow " ---> 节点 ${ip} 连通性测试失败，跳过"
+            continue
+        fi
+
+        printf '%s\n' "$row" > "$vgSelected"
+        chmod 600 "$vgSelected"
+        vpngateDecodeSelected || continue
+        vpngatePatchOvpn || continue
+        vpngateInstallOpenVPN || return 1
+        vpngateWriteBridgeConfig "$port" "$binType" || continue
+        vpngateInstallServices "$port" "$binType" || continue
+
+        echoContent skyBlue " ---> 正在启动 OpenVPN + 本地SOCKS桥接..."
+        vpngateStopBridge
+        if ! vpngateStartBridge; then
+            echoContent yellow " ---> 节点 ${ip} 启动失败，跳过"
+            vpngateStopBridge
+            continue
+        fi
+        sleep 2
+        if ! vpngateCheckBridge "$port"; then
+            echoContent yellow " ---> 节点 ${ip} 桥接检查失败，跳过"
+            vpngateStopBridge
+            continue
+        fi
+        if ! vpngateTestChain "$port"; then
+            if (( total > 1 )); then
+                echoContent yellow " ---> 节点 ${ip} 出口测试失败，跳过"
+                vpngateStopBridge
+                continue
+            fi
+        fi
+
+        # 只切换出口，不改 socks5 路由
+        local now
+        now=$(date '+%Y-%m-%d %H:%M:%S')
+        if [[ -f "$vgState" ]]; then
+            local _tmpState
+            _tmpState=$(mktemp)
+            jq --argjson idx "${idx}" --argjson total "${total}" --arg time "$now" \
+                --arg country "$country" --arg ip "$ip" --arg score "$score" --arg ping "$ping" --arg speed "$speed" --arg log "$logType" \
+                '. + {candidate_index:$idx,candidate_total:$total,updated_at:$time,selected:{country:$country,ip:$ip,score:$score,ping:$ping,speed:$speed,log:$log}}' \
+                "$vgState" > "$_tmpState" 2>/dev/null && mv "$_tmpState" "$vgState" || rm -f "$_tmpState"
+        fi
+        echoContent green " ---> 已切换到 VPNGate 节点: ${country} ${ip} (${idx}/${total})"
+        return 0
+    done
+
+    echoContent red " ---> 没有可用的候选VPNGate节点"
+    return 1
+}
+
+vpngateAutoFailoverCheck() {
+    # 供 cron 调用：出口不通则自动切换下一个
+    vpngateInit || return 1
+    [[ -f "$vgState" ]] || return 0
+    local port
+    port=$(jq -r '.bridge_port // empty' "$vgState" 2>/dev/null)
+    [[ -n "$port" ]] || return 0
+    if vpngateTestChain "$port" >/dev/null 2>&1; then
+        return 0
+    fi
+    vpngateSwitchNext >/dev/null 2>&1 || return 1
+    return 0
+}
+
 vpngateRoutingMenu() {
     vpngateInit || return 1
     echoContent skyBlue "\n功能 1/${totalProgress} : VPNGate分流（链式出口）"
@@ -10800,7 +10923,8 @@ vpngateRoutingMenu() {
     echoContent yellow "5.查看日志"
     echoContent yellow "6.导出VPNGate节点订阅（订阅超链接）"
     echoContent yellow "7.停止/移除VPNGate链式分流"
-    echoContent yellow "8.仅浏览/筛选节点（不设置链式）"
+    echoContent yellow "8.切换到下一个可用候选节点"
+    echoContent yellow "9.仅浏览/筛选节点（不设置链式）"
     read -r -p "请选择:" vgMenuChoice
 
     case "$vgMenuChoice" in
@@ -10837,11 +10961,14 @@ vpngateRoutingMenu() {
         vpngateStopAndRemove
         ;;
     8)
+        vpngateSwitchNext
+        ;;
+    9)
         vpngateFilterMenu false || true
         if [[ -s "$vgSelected" ]]; then
             echoContent green " ---> 已选择节点（未设置链式）。可使用菜单6导出，或使用菜单1设置链式出口。"
             local row
-            row=$(cat "$vgSelected")
+            row=$(head -n 1 "$vgSelected")
             echoContent green "  $(vpngatePrettyName "$row")"
         fi
         ;;
