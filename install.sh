@@ -9985,7 +9985,7 @@ depend() {
     need net
 }
 start_pre() {
-    for i in $(seq 1 30); do
+    for i in \$(seq 1 30); do
         if ip link show tunvpngate >/dev/null 2>&1; then
             return 0
         fi
@@ -10023,7 +10023,7 @@ Wants=vpngate-openvpn.service
 
 [Service]
 Type=simple
-ExecStartPre=/bin/sh -c 'for i in $(seq 1 30); do ip link show tunvpngate >/dev/null 2>&1 && exit 0; sleep 1; done; echo "tunvpngate not ready" >&2; exit 1'
+ExecStartPre=/bin/sh -c 'for i in \$(seq 1 30); do ip link show tunvpngate >/dev/null 2>&1 && exit 0; sleep 1; done; echo "tunvpngate not ready" >&2; exit 1'
 ExecStart=/bin/sh -c 'exec ${startCmd} >> ${vgBridgeLog} 2>&1'
 Restart=always
 RestartSec=5
