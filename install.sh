@@ -9433,16 +9433,50 @@ vpngatePaths() {
     vgSubs="$vgRoot/subscriptions"
     vgTun="tunvpngate"
     vgBridgePortFile="$vgRoot/bridge.port"
+    vgNodesDir="$vgRoot/nodes"
+}
+
+vpngateSlotPaths() {
+    # slot 编号从1开始，便于人读
+    local slot=$1
+    vpngatePaths
+    vgSlotId="vg${slot}"
+    vgSlotDir="$vgNodesDir/${vgSlotId}"
+    vgSlotOvpn="$vgSlotDir/node.ovpn"
+    vgSlotAuth="$vgSlotDir/auth.txt"
+    vgSlotLog="$vgSlotDir/openvpn.log"
+    vgSlotBridgeConfig="$vgSlotDir/bridge.json"
+    vgSlotBridgeLog="$vgSlotDir/bridge.log"
+    vgSlotTun="tun${vgSlotId}"
+    vgSlotPortFile="$vgSlotDir/bridge.port"
+    vgSlotServiceOpenVPN="vpngate-${vgSlotId}-openvpn"
+    vgSlotServiceBridge="vpngate-${vgSlotId}-bridge"
 }
 
 vpngateInit() {
     vpngatePaths
-    mkdir -p "$vgRoot" "$vgSubs" || return 1
+    mkdir -p "$vgRoot" "$vgSubs" "$vgNodesDir" || return 1
     chmod 700 "$vgRoot" || return 1
     if [[ ! -f "$vgState" ]]; then
-        printf '%s\n' '{"selected":null,"bridge_port":null,"node_name":"","mode":""}' >"$vgState"
+        printf '%s\n' '{"selected":null,"bridge_port":null,"node_name":"","mode":"","active_slots":[]}' >"$vgState"
         chmod 600 "$vgState"
     fi
+}
+
+vpngateUseSlot() {
+    local slot=$1
+    vpngateSlotPaths "$slot"
+    mkdir -p "$vgSlotDir" || return 1
+    # 将全局路径指向该 slot（兼容现有函数）
+    vgOvpn="$vgSlotOvpn"
+    vgAuth="$vgSlotAuth"
+    vgLog="$vgSlotLog"
+    vgBridgeConfig="$vgSlotBridgeConfig"
+    vgBridgeLog="$vgSlotBridgeLog"
+    vgTun="$vgSlotTun"
+    vgBridgePortFile="$vgSlotPortFile"
+    vgServiceOpenVPN="$vgSlotServiceOpenVPN"
+    vgServiceBridge="$vgSlotServiceBridge"
 }
 
 vpngateEnsureTools() {
@@ -9781,25 +9815,31 @@ vpngateSelectRowField() {
     printf '%s\n' "$row" | awk -F'|' -v i="$idx" '{print $i}'
 }
 
+vpngateDecodeRowToFile() {
+    local row=$1 outFile=$2
+    local b64
+    b64=$(vpngateSelectRowField "$row" 15)
+    if [[ -z "$b64" ]]; then
+        echoContent red " ---> 所选节点缺少OpenVPN配置数据"
+        return 1
+    fi
+    printf '%s' "$b64" | tr -d '\r\n ' | base64 -d > "$outFile" 2>/dev/null || {
+        echoContent red " ---> OpenVPN配置解码失败"
+        return 1
+    }
+    chmod 600 "$outFile"
+    return 0
+}
+
 vpngateDecodeSelected() {
     vpngateInit || return 1
     if [[ ! -s "$vgSelected" ]]; then
         echoContent red " ---> 尚未选择VPNGate节点"
         return 1
     fi
-    local row b64
-    row=$(cat "$vgSelected")
-    b64=$(vpngateSelectRowField "$row" 15)
-    if [[ -z "$b64" ]]; then
-        echoContent red " ---> 所选节点缺少OpenVPN配置数据"
-        return 1
-    fi
-    printf '%s' "$b64" | tr -d '\r\n ' | base64 -d > "$vgOvpn" 2>/dev/null || {
-        echoContent red " ---> OpenVPN配置解码失败"
-        return 1
-    }
-    chmod 600 "$vgOvpn"
-    return 0
+    local row
+    row=$(head -n 1 "$vgSelected")
+    vpngateDecodeRowToFile "$row" "$vgOvpn"
 }
 
 vpngatePatchOvpn() {
@@ -9973,6 +10013,9 @@ vpngateInstallServices() {
     local port=$1 binType=$2
     vpngatePaths
     local binPath startCmd openvpnBin bridgeArgs
+    local svcOvpn="${vgServiceOpenVPN:-vpngate-openvpn}"
+    local svcBridge="${vgServiceBridge:-vpngate-bridge}"
+    local tunName="${vgTun:-tunvpngate}"
     openvpnBin=$(vpngateOpenVPNBin 2>/dev/null || command -v openvpn 2>/dev/null || echo "/usr/sbin/openvpn")
     if [[ "$binType" == "sing-box" ]]; then
         binPath="/etc/v2ray-agent/sing-box/sing-box"
@@ -9985,27 +10028,27 @@ vpngateInstallServices() {
     fi
 
     if [[ "${release}" == "alpine" ]]; then
-        cat > /etc/init.d/vpngate-openvpn <<RC
+        cat > "/etc/init.d/${svcOvpn}" <<RC
 #!/sbin/openrc-run
-name="vpngate-openvpn"
+name="${svcOvpn}"
 command="${openvpnBin}"
 command_args="--config ${vgOvpn}"
 command_background=true
-pidfile="/run/vpngate-openvpn.pid"
+pidfile="/run/${svcOvpn}.pid"
 output_log="${vgLog}"
 error_log="${vgLog}"
 depend() {
     need net
 }
 RC
-        chmod +x /etc/init.d/vpngate-openvpn
-        cat > /etc/init.d/vpngate-bridge <<RC
+        chmod +x "/etc/init.d/${svcOvpn}"
+        cat > "/etc/init.d/${svcBridge}" <<RC
 #!/sbin/openrc-run
-name="vpngate-bridge"
+name="${svcBridge}"
 command="${binPath}"
 command_args="${bridgeArgs}"
 command_background=true
-pidfile="/run/vpngate-bridge.pid"
+pidfile="/run/${svcBridge}.pid"
 output_log="${vgBridgeLog}"
 error_log="${vgBridgeLog}"
 depend() {
@@ -10013,22 +10056,22 @@ depend() {
 }
 start_pre() {
     for i in \$(seq 1 30); do
-        if ip link show tunvpngate >/dev/null 2>&1; then
+        if ip link show ${tunName} >/dev/null 2>&1; then
             return 0
         fi
         sleep 1
     done
-    eerror "tunvpngate not ready"
+    eerror "${tunName} not ready"
     return 1
 }
 RC
-        chmod +x /etc/init.d/vpngate-bridge
-        rc-update add vpngate-openvpn default >/dev/null 2>&1 || true
-        rc-update add vpngate-bridge default >/dev/null 2>&1 || true
+        chmod +x "/etc/init.d/${svcBridge}"
+        rc-update add "${svcOvpn}" default >/dev/null 2>&1 || true
+        rc-update add "${svcBridge}" default >/dev/null 2>&1 || true
     else
-        cat > /etc/systemd/system/vpngate-openvpn.service <<EOF
+        cat > "/etc/systemd/system/${svcOvpn}.service" <<EOF
 [Unit]
-Description=VPNGate OpenVPN chain endpoint
+Description=VPNGate OpenVPN chain endpoint (${svcOvpn})
 After=network-online.target
 Wants=network-online.target
 
@@ -10042,15 +10085,15 @@ LimitNOFILE=65536
 [Install]
 WantedBy=multi-user.target
 EOF
-        cat > /etc/systemd/system/vpngate-bridge.service <<EOF
+        cat > "/etc/systemd/system/${svcBridge}.service" <<EOF
 [Unit]
-Description=VPNGate local SOCKS bridge
-After=vpngate-openvpn.service
-Wants=vpngate-openvpn.service
+Description=VPNGate local SOCKS bridge (${svcBridge})
+After=${svcOvpn}.service
+Wants=${svcOvpn}.service
 
 [Service]
 Type=simple
-ExecStartPre=/bin/sh -c 'for i in \$(seq 1 30); do ip link show tunvpngate >/dev/null 2>&1 && exit 0; sleep 1; done; echo "tunvpngate not ready" >&2; exit 1'
+ExecStartPre=/bin/sh -c 'for i in \$(seq 1 30); do ip link show ${tunName} >/dev/null 2>&1 && exit 0; sleep 1; done; echo "${tunName} not ready" >&2; exit 1'
 ExecStart=/bin/sh -c 'exec ${startCmd} >> ${vgBridgeLog} 2>&1'
 Restart=always
 RestartSec=5
@@ -10060,8 +10103,8 @@ LimitNOFILE=65536
 WantedBy=multi-user.target
 EOF
         systemctl daemon-reload >/dev/null 2>&1 || true
-        systemctl enable vpngate-openvpn.service >/dev/null 2>&1 || true
-        systemctl enable vpngate-bridge.service >/dev/null 2>&1 || true
+        systemctl enable "${svcOvpn}.service" >/dev/null 2>&1 || true
+        systemctl enable "${svcBridge}.service" >/dev/null 2>&1 || true
     fi
 }
 
@@ -10079,22 +10122,26 @@ vpngateOpenVPNBin() {
 
 vpngateStopBridge() {
     vpngatePaths
+    local svcOvpn="${vgServiceOpenVPN:-vpngate-openvpn}"
+    local svcBridge="${vgServiceBridge:-vpngate-bridge}"
     if [[ "${release}" == "alpine" ]]; then
-        rc-service vpngate-bridge stop >/dev/null 2>&1 || true
-        rc-service vpngate-openvpn stop >/dev/null 2>&1 || true
+        rc-service "${svcBridge}" stop >/dev/null 2>&1 || true
+        rc-service "${svcOvpn}" stop >/dev/null 2>&1 || true
     else
-        systemctl stop vpngate-bridge.service >/dev/null 2>&1 || true
-        systemctl stop vpngate-openvpn.service >/dev/null 2>&1 || true
+        systemctl stop "${svcBridge}.service" >/dev/null 2>&1 || true
+        systemctl stop "${svcOvpn}.service" >/dev/null 2>&1 || true
     fi
     # 清理残留进程
     pkill -f "openvpn --config ${vgOvpn}" >/dev/null 2>&1 || true
-    pkill -f "vpngate/bridge.json" >/dev/null 2>&1 || true
+    pkill -f "${vgBridgeConfig}" >/dev/null 2>&1 || true
 }
 
 vpngateStartBridge() {
     vpngatePaths
+    local svcOvpn="${vgServiceOpenVPN:-vpngate-openvpn}"
+    local svcBridge="${vgServiceBridge:-vpngate-bridge}"
     if [[ "${release}" == "alpine" ]]; then
-        rc-service vpngate-openvpn restart >/dev/null 2>&1 || rc-service vpngate-openvpn start >/dev/null 2>&1 || return 1
+        rc-service "${svcOvpn}" restart >/dev/null 2>&1 || rc-service "${svcOvpn}" start >/dev/null 2>&1 || return 1
         # 等待tun
         local i
         for i in $(seq 1 25); do
@@ -10107,10 +10154,10 @@ vpngateStartBridge() {
             echoContent red " ---> OpenVPN 已启动但 ${vgTun} 未出现，请检查 ${vgLog}"
             return 1
         fi
-        rc-service vpngate-bridge restart >/dev/null 2>&1 || rc-service vpngate-bridge start >/dev/null 2>&1 || return 2
+        rc-service "${svcBridge}" restart >/dev/null 2>&1 || rc-service "${svcBridge}" start >/dev/null 2>&1 || return 2
     else
         systemctl daemon-reload >/dev/null 2>&1 || true
-        systemctl restart vpngate-openvpn.service >/dev/null 2>&1 || return 1
+        systemctl restart "${svcOvpn}.service" >/dev/null 2>&1 || return 1
         local i
         for i in $(seq 1 25); do
             if ip link show "${vgTun}" >/dev/null 2>&1; then
@@ -10124,9 +10171,9 @@ vpngateStartBridge() {
             tail -n 20 "${vgLog}" 2>/dev/null || true
             return 1
         fi
-        systemctl restart vpngate-bridge.service >/dev/null 2>&1 || true
+        systemctl restart "${svcBridge}.service" >/dev/null 2>&1 || true
         sleep 2
-        if ! systemctl is-active --quiet vpngate-bridge.service >/dev/null 2>&1; then
+        if ! systemctl is-active --quiet "${svcBridge}.service" >/dev/null 2>&1; then
             # 再给一次机会：检查端口是否实际已监听
             local _vgPort
             _vgPort=$(cat "${vgBridgePortFile}" 2>/dev/null | tr -cd '0-9')
@@ -10136,7 +10183,7 @@ vpngateStartBridge() {
             echoContent red " ---> SOCKS桥接启动失败，请检查 ${vgBridgeLog}"
             echoContent yellow " ---> 最近日志："
             tail -n 30 "${vgBridgeLog}" 2>/dev/null || true
-            systemctl status vpngate-bridge.service --no-pager -l 2>/dev/null | tail -n 20 || true
+            systemctl status "${svcBridge}.service" --no-pager -l 2>/dev/null | tail -n 20 || true
             return 2
         fi
     fi
@@ -10483,20 +10530,43 @@ vpngateSetupChain() {
         return 1
     fi
 
-    echoContent skyBlue "\n ---> 已选择 ${#candidates[@]} 个VPNGate候选节点（将自动测试并按顺序尝试）"
-    # 保存候选列表，供后续自动切换
+    local desiredExitCount=3
+    echoContent yellow "请输入要同时启用的VPNGate出口数量(默认3，最多5；用于多出口同时生效/测速对比):"
+    read -r -p "数量:" desiredExitCount
+    desiredExitCount=$(echo "${desiredExitCount}" | tr -cd '0-9')
+    [[ -z "$desiredExitCount" ]] && desiredExitCount=3
+    (( desiredExitCount < 1 )) && desiredExitCount=1
+    (( desiredExitCount > 5 )) && desiredExitCount=5
+    if (( desiredExitCount > ${#candidates[@]} )); then
+        desiredExitCount=${#candidates[@]}
+    fi
+
+    echoContent skyBlue "\n ---> 已选择 ${#candidates[@]} 个VPNGate候选节点，将尝试建立 ${desiredExitCount} 个同时生效的出口"
+
+    # 保存候选列表
     : > "$vgCandidates"
     for line in "${candidates[@]}"; do printf '%s\n' "$line" >> "$vgCandidates"; done
     chmod 600 "$vgCandidates"
 
-    local binType port
+    local binType
     binType=$(vpngateEnsureBridgeBinary) || return 1
-    port=$(vpngatePickBridgePort 31289)
 
-    local idx=0 ok=false
+    # 先选核心/入站/用户（多出口共用，后面可自动分配）
+    echoContent skyBlue "\n ---> 选择要使用VPNGate链式出口的核心/入站（作为链的起点）"
+    local core tags users
+    socks5OutboundChooseCore || return 1
+    core=$socks5SelectedCore
+    tags=$(socks5OutboundChooseTags "$core" '[]') || return 1
+    users=$(socks5OutboundChooseUsers "$core" "$tags" '[]') || return 1
+
+    local -a successRows=() successSlots=() successPorts=() successNames=() successIds=()
+    local idx=0 okCount=0
     local row country ip ping speed score logType
+
     for row in "${candidates[@]}"; do
         idx=$((idx+1))
+        (( okCount >= desiredExitCount )) && break
+
         country=$(vpngateSelectRowField "$row" 7)
         ip=$(vpngateSelectRowField "$row" 2)
         ping=$(vpngateSelectRowField "$row" 4)
@@ -10505,7 +10575,6 @@ vpngateSetupChain() {
         logType=$(vpngateSelectRowField "$row" 12)
         echoContent skyBlue "\n ---> [${idx}/${#candidates[@]}] 尝试节点: ${country} ${ip} Ping:${ping}ms 带宽:$(vpngateSpeedMbps "$speed")Mbps 分数:${score} 日志:${logType}"
 
-        # 快速连通性测试（自动排除明显不可达节点）
         echoContent yellow " ---> 正在测试节点连通性..."
         if ! vpngateProbeCandidate "$row"; then
             echoContent yellow " ---> 节点 ${ip} 连通性测试失败，自动跳过"
@@ -10513,18 +10582,24 @@ vpngateSetupChain() {
         fi
         echoContent green " ---> 连通性测试通过"
 
-        # 写入当前候选并尝试建立链路
+        local slot=$((okCount+1))
+        vpngateUseSlot "$slot"
+        local port
+        port=$(vpngatePickBridgePort "$((31288 + slot))")
+
         printf '%s\n' "$row" > "$vgSelected"
         chmod 600 "$vgSelected"
 
-        vpngateDecodeSelected || { echoContent yellow " ---> 配置解码失败，跳过"; continue; }
+        if ! vpngateDecodeRowToFile "$row" "$vgOvpn"; then
+            echoContent yellow " ---> 配置解码失败，跳过"
+            continue
+        fi
         vpngatePatchOvpn || { echoContent yellow " ---> 配置处理失败，跳过"; continue; }
         vpngateInstallOpenVPN || return 1
-
         vpngateWriteBridgeConfig "$port" "$binType" || { echoContent yellow " ---> 桥接配置生成失败，跳过"; continue; }
         vpngateInstallServices "$port" "$binType" || { echoContent yellow " ---> 服务安装失败，跳过"; continue; }
 
-        echoContent skyBlue " ---> 正在启动 OpenVPN + 本地SOCKS桥接..."
+        echoContent skyBlue " ---> 正在启动 OpenVPN + 本地SOCKS桥接(槽位 ${slot}, 端口 ${port})..."
         vpngateStopBridge
         if ! vpngateStartBridge; then
             echoContent yellow " ---> 节点 ${ip} 启动失败，自动尝试下一个"
@@ -10541,47 +10616,157 @@ vpngateSetupChain() {
             continue
         fi
 
-        # 实际出口测试（失败也允许继续，但优先尝试下一个节点）
         local _vgTestOk=false
         if vpngateTestChain "$port"; then
             _vgTestOk=true
         fi
-        if [[ "${_vgTestOk}" != "true" && ${#candidates[@]} -gt 1 ]]; then
+        if [[ "${_vgTestOk}" != "true" && $((desiredExitCount - okCount)) -lt $(( ${#candidates[@]} - idx + 1 )) ]]; then
             echoContent yellow " ---> 节点 ${ip} 出口测试失败，自动尝试下一个"
             vpngateStopBridge
             continue
         fi
 
-        # 注册到 socks5Outbound 作为链式末端
-        if vpngateRegisterToSocks5 "$row" "$port"; then
-            ok=true
-            break
-        fi
+        local nodeName nodeId
+        nodeName=$(vpngatePrettyName "$row")
+        nodeName="${nodeName}-S${slot}"
+        ipSan=$(echo "$ip" | tr -cd '0-9A-Fa-f.:')
+        ccSan=$(echo "$country" | tr -cd 'A-Za-z0-9')
+        nodeId="vpngate-${ccSan}-${ipSan}-s${slot}"
+        nodeId=$(echo "$nodeId" | tr '.:_' '-' | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9-]/-/g; s/--*/-/g; s/^-//; s/-$//')
 
-        echoContent yellow " ---> 节点 ${ip} 注册路由失败，自动尝试下一个"
-        vpngateStopBridge
+        successRows+=("$row")
+        successSlots+=("$slot")
+        successPorts+=("$port")
+        successNames+=("$nodeName")
+        successIds+=("$nodeId")
+        okCount=$((okCount+1))
+        echoContent green " ---> 出口已就绪: ${nodeName} (127.0.0.1:${port}, ${vgTun})"
     done
 
-    if [[ "$ok" != "true" ]]; then
-        echoContent red " ---> 所有候选VPNGate节点均不可用，请重新筛选/选择"
-        echoContent yellow " ---> 可查看日志: tail -n 50 ${vgLog}"
-        echoContent yellow " ---> 可查看日志: tail -n 50 ${vgBridgeLog}"
+    if (( okCount == 0 )); then
+        echoContent red " ---> 没有可用的VPNGate节点，请重新筛选/选择"
         return 1
     fi
 
-    # 记录候选索引
-    if [[ -f "$vgState" ]]; then
-        local _tmpState
-        _tmpState=$(mktemp)
-        jq --argjson idx "${idx}" --argjson total "${#candidates[@]}" '. + {candidate_index:$idx,candidate_total:$total}' "$vgState" > "$_tmpState" 2>/dev/null && mv "$_tmpState" "$vgState" || rm -f "$_tmpState"
-    fi
+    # 注册节点到 socks5Outbound（多出口）
+    echoContent skyBlue "\n ---> 正在注册 ${okCount} 个VPNGate出口节点..."
+    local i
+    for ((i=0; i<okCount; i++)); do
+        local nRow="${successRows[$i]}" nPort="${successPorts[$i]}" nName="${successNames[$i]}" nId="${successIds[$i]}" nSlot="${successSlots[$i]}"
+        local node
+        node=$(jq -n --arg id "$nId" --arg name "$nName" --arg server "127.0.0.1" \
+            --arg core "$core" --argjson port "$nPort" \
+            --argjson tags "$tags" --argjson users "$users" \
+            '{
+                id:$id,name:$name,server:$server,server_port:$port,version:"5",
+                username:"",password:"",inbound_tags:$tags,inbound_core:$core,enabled:true
+            } + $users') || { echoContent red " ---> 节点构建失败: $nName"; continue; }
+        socks5OutboundTransaction socks5OutboundEditNode "$node" "false" "null" || {
+            echoContent red " ---> 节点注册失败: $nName"
+            continue
+        }
+        echoContent green " ---> 已注册节点: ${nName}"
+    done
 
-    echoContent green "\n ---> VPNGate链式连接设置完成（当前第 ${idx}/${#candidates[@]} 个候选）"
-    echoContent yellow " ---> 注意：VPNGate为公共志愿者节点，稳定性/速度/隐私不可保证；可在菜单中使用“切换下一个节点/自动故障切换”。"
+    # 路由分配
+    echoContent yellow "\n请选择多出口路由方式："
+    echoContent yellow "1.按入站自动分配(推荐：不同入站绑定不同VPNGate出口，便于测速对比)"
+    echoContent yellow "2.全部入站走第一个出口(兼容单出口模式)"
+    echoContent yellow "3.设为默认出口(第一个节点)"
+    echoContent yellow "0.仅添加节点，不创建规则"
+    read -r -p "请选择:" routeMode
+
+    case "$routeMode" in
+    1)
+        # 将所选入站按顺序分配到多个出口
+        local tagCount
+        tagCount=$(echo "$tags" | jq 'length')
+        if (( tagCount == 0 )); then
+            # 没有具体入站，退化为默认出口
+            socks5OutboundTransaction socks5OutboundSetDefault "$core" "${successIds[0]}" || true
+        else
+            for ((i=0; i<tagCount; i++)); do
+                local oneTag oneTags oneNodeId oneRouteId oneRoute filteredUsers
+                oneTag=$(echo "$tags" | jq -r ".[$i]")
+                oneTags=$(jq -n --arg t "$oneTag" '[$t]')
+                oneNodeId="${successIds[$((i % okCount))]}"
+                oneRouteId="route-vg-$(date +%s)-$RANDOM-$i"
+                filteredUsers=$(echo "$users" | jq -c --arg tag "$oneTag" 'if .user_mode=="selected" then .user_refs=[.user_refs[]|select(.inbound_tag==$tag)] | if (.user_refs|length)==0 then {user_mode:"all",user_refs:[]} else . end else . end')
+                oneRoute=$(jq -n --arg id "$oneRouteId" --arg core "$core" --arg node "$oneNodeId" \
+                    --argjson tags "$oneTags" --argjson users "$filteredUsers" '
+                    {id:$id,core:$core,scope:"all",inbound_tags:$tags,outbound_node:$node,priority:100,enabled:true,domains:[],rule_sets:[],ip_cidrs:[]}+$users')
+                socks5OutboundTransaction socks5OutboundSaveRoute "$oneRoute" "false" || echoContent yellow " ---> 规则创建失败: ${oneTag}"
+            done
+        fi
+        ;;
+    2)
+        if jq -e '(.|length)==0' <<<"$tags" >/dev/null 2>&1 && jq -e '.user_mode=="all"' <<<"$users" >/dev/null 2>&1; then
+            socks5OutboundTransaction socks5OutboundSetDefault "$core" "${successIds[0]}" || true
+        else
+            local routeId route
+            routeId="route-vg-$(date +%s)-$RANDOM"
+            route=$(jq -n --arg id "$routeId" --arg core "$core" --arg node "${successIds[0]}" \
+                --argjson tags "$tags" --argjson users "$users" '
+                {id:$id,core:$core,scope:"all",inbound_tags:$tags,outbound_node:$node,priority:100,enabled:true,domains:[],rule_sets:[],ip_cidrs:[]}+$users')
+            socks5OutboundTransaction socks5OutboundEditNode "$(jq -n --arg id "${successIds[0]}" --arg name "${successNames[0]}" --arg server "127.0.0.1" --arg core "$core" --argjson port "${successPorts[0]}" --argjson tags "$tags" --argjson users "$users" '{id:$id,name:$name,server:$server,server_port:$port,version:"5",username:"",password:"",inbound_tags:$tags,inbound_core:$core,enabled:true}+$users')" "false" "$route" || true
+        fi
+        ;;
+    3)
+        socks5OutboundTransaction socks5OutboundSetDefault "$core" "${successIds[0]}" || true
+        ;;
+    0)
+        ;;
+    esac
+
+    # 记录状态
+    local now
+    now=$(date '+%Y-%m-%d %H:%M:%S')
+    local slotsJson="[]"
+    for ((i=0; i<okCount; i++)); do
+        slotsJson=$(echo "$slotsJson" | jq --argjson slot "${successSlots[$i]}" --arg port "${successPorts[$i]}" --arg name "${successNames[$i]}" --arg id "${successIds[$i]}" --argjson idx "$((i+1))" '. + [{slot:$slot,port:($port|tonumber),name:$name,node_id:$id,candidate_index:$idx}]')
+    done
+    jq -n --arg time "$now" --arg core "$core" --argjson count "$okCount" --argjson slots "$slotsJson" \
+        '{mode:"multi-chain",updated_at:$time,core:$core,active_count:$count,slots:$slots,candidate_index:1,candidate_total:'"${#candidates[@]}"'}' > "$vgState"
+    chmod 600 "$vgState"
+
+    echoContent green "\n ---> VPNGate多出口链式连接设置完成（${okCount} 个出口同时生效）"
+    echoContent yellow " ---> 可在 Xray/Sing-box 路由中看到多个 VG-Chain 出口节点；不同入站可走不同出口以对比速度/纯净度。"
+    echoContent yellow " ---> 菜单 8 可切换候选节点；如需重建出口请重新执行本菜单。"
 }
 vpngateStopAndRemove() {
     vpngateInit || return 1
-    vpngateStopBridge
+
+    # 停止新式多槽位服务
+    local slot
+    for slot in 1 2 3 4 5; do
+        vpngateUseSlot "$slot"
+        vpngateStopBridge
+        if [[ "${release}" == "alpine" ]]; then
+            rc-update del "vpngate-vg${slot}-openvpn" default >/dev/null 2>&1 || true
+            rc-update del "vpngate-vg${slot}-bridge" default >/dev/null 2>&1 || true
+            rm -f "/etc/init.d/vpngate-vg${slot}-openvpn" "/etc/init.d/vpngate-vg${slot}-bridge" >/dev/null 2>&1 || true
+        else
+            systemctl disable "vpngate-vg${slot}-openvpn.service" >/dev/null 2>&1 || true
+            systemctl disable "vpngate-vg${slot}-bridge.service" >/dev/null 2>&1 || true
+            rm -f "/etc/systemd/system/vpngate-vg${slot}-openvpn.service" "/etc/systemd/system/vpngate-vg${slot}-bridge.service" >/dev/null 2>&1 || true
+        fi
+    done
+
+    # 兼容旧版单服务
+    if [[ "${release}" == "alpine" ]]; then
+        rc-service vpngate-bridge stop >/dev/null 2>&1 || true
+        rc-service vpngate-openvpn stop >/dev/null 2>&1 || true
+        rc-update del vpngate-openvpn default >/dev/null 2>&1 || true
+        rc-update del vpngate-bridge default >/dev/null 2>&1 || true
+        rm -f /etc/init.d/vpngate-openvpn /etc/init.d/vpngate-bridge
+    else
+        systemctl stop vpngate-bridge.service >/dev/null 2>&1 || true
+        systemctl stop vpngate-openvpn.service >/dev/null 2>&1 || true
+        systemctl disable vpngate-bridge.service >/dev/null 2>&1 || true
+        systemctl disable vpngate-openvpn.service >/dev/null 2>&1 || true
+        rm -f /etc/systemd/system/vpngate-openvpn.service /etc/systemd/system/vpngate-bridge.service
+        systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
 
     # 从 socks5Outbound 中移除 vpngate 节点
     socks5OutboundPaths
@@ -10591,28 +10776,16 @@ vpngateStopAndRemove() {
         if [[ -n "$ids" ]]; then
             while IFS= read -r id; do
                 [[ -n "$id" ]] || continue
-                # 通过事务删除节点（会同时清理相关路由/默认出口）
                 socks5OutboundTransaction socks5OutboundDelete node "$id" >/dev/null 2>&1 || true
             done <<<"$ids"
         fi
     fi
 
-    if [[ "${release}" == "alpine" ]]; then
-        rc-update del vpngate-openvpn default >/dev/null 2>&1 || true
-        rc-update del vpngate-bridge default >/dev/null 2>&1 || true
-        rm -f /etc/init.d/vpngate-openvpn /etc/init.d/vpngate-bridge
-    else
-        systemctl disable vpngate-openvpn.service >/dev/null 2>&1 || true
-        systemctl disable vpngate-bridge.service >/dev/null 2>&1 || true
-        rm -f /etc/systemd/system/vpngate-openvpn.service /etc/systemd/system/vpngate-bridge.service
-        systemctl daemon-reload >/dev/null 2>&1 || true
-    fi
-
-    rm -f "$vgOvpn" "$vgAuth" "$vgBridgeConfig" "$vgBridgeLog" "$vgLog" "$vgSelected" "$vgBridgePortFile"
+    rm -rf "$vgNodesDir"
+    rm -f "$vgOvpn" "$vgAuth" "$vgBridgeConfig" "$vgBridgeLog" "$vgLog" "$vgSelected" "$vgCandidates" "$vgBridgePortFile"
     rm -f "$vgState"
     echoContent green " ---> VPNGate链式分流已停止并移除"
 }
-
 vpngateExportSubscription() {
     vpngateInit || return 1
     vpngateFetchList false || return 1
@@ -10794,6 +10967,10 @@ vpngateViewLogs() {
 
 vpngateSwitchNext() {
     vpngateInit || return 1
+    if [[ -f "$vgState" ]] && jq -e '.mode=="multi-chain"' "$vgState" >/dev/null 2>&1; then
+        echoContent yellow " ---> 当前为多出口同时生效模式；如需更换节点请重新执行“选择VPNGate节点并设置为链式出口”"
+        return 0
+    fi
     if [[ ! -s "$vgCandidates" ]]; then
         echoContent red " ---> 没有候选节点列表，请先在菜单中选择并设置VPNGate节点"
         return 1
