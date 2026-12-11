@@ -10236,7 +10236,7 @@ vpngateChainSuffix() {
     vpngatePaths 2>/dev/null || true
     local hasNode=false
     if [[ -f "/etc/v2ray-agent/socks5_outbound/state/outbounds.json" ]]; then
-        if jq -e '.nodes[] | select(.enabled==true and (.node_type=="vpngate_chain" or (.id|startswith("vpngate_"))))' /etc/v2ray-agent/socks5_outbound/state/outbounds.json >/dev/null 2>&1; then
+        if jq -e '.nodes[] | select(.enabled==true and (.node_type=="vpngate_chain" or (.id|startswith("vpngate_")) or (.id|startswith("vpngate-"))))' /etc/v2ray-agent/socks5_outbound/state/outbounds.json >/dev/null 2>&1; then
             hasNode=true
         fi
     fi
@@ -10282,8 +10282,9 @@ vpngateRegisterToSocks5() {
     local ip cc
     ip=$(vpngateSelectRowField "$row" 2 | tr -cd '0-9A-Fa-f.:')
     cc=$(vpngateSelectRowField "$row" 7 | tr -cd 'A-Za-z0-9')
-    nodeId="vpngate_${cc}_${ip}"
-    nodeId=$(echo "$nodeId" | tr '.:' '_' | tr '[:upper:]' '[:lower:]')
+    nodeId="vpngate-${cc}-${ip}"
+    # socks5OutboundValidate 要求 id 匹配 ^[a-z0-9][a-z0-9-]*$
+    nodeId=$(echo "$nodeId" | tr '.:_' '-' | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9-]/-/g; s/--*/-/g; s/^-//; s/-$//')
 
     # 选择要链式转发的入站核心/入站
     echoContent skyBlue "\n ---> 选择要使用VPNGate链式出口的核心/入站（作为链的起点）"
@@ -10294,16 +10295,10 @@ vpngateRegisterToSocks5() {
     users=$(socks5OutboundChooseUsers "$core" "$tags" '[]') || return 1
 
     local node
+    # 注意：socks5OutboundValidate 对节点字段做严格白名单校验，这里只保留标准字段
     node=$(jq -n --arg id "$nodeId" --arg name "$nodeName" --arg server "127.0.0.1" \
         --arg core "$core" --argjson port "$port" \
         --argjson tags "$tags" --argjson users "$users" \
-        --arg vg_country "$(vpngateSelectRowField "$row" 7)" \
-        --arg vg_ip "$(vpngateSelectRowField "$row" 2)" \
-        --arg vg_speed "$(vpngateSelectRowField "$row" 5)" \
-        --arg vg_score "$(vpngateSelectRowField "$row" 3)" \
-        --arg vg_ping "$(vpngateSelectRowField "$row" 4)" \
-        --arg vg_log "$(vpngateSelectRowField "$row" 12)" \
-        --arg vg_operator "$(vpngateSelectRowField "$row" 13)" \
         '{
             id:$id,
             name:$name,
@@ -10314,15 +10309,7 @@ vpngateRegisterToSocks5() {
             password:"",
             inbound_tags:$tags,
             inbound_core:$core,
-            enabled:true,
-            node_type:"vpngate_chain",
-            vg_country:$vg_country,
-            vg_ip:$vg_ip,
-            vg_speed:$vg_speed,
-            vg_score:$vg_score,
-            vg_ping:$vg_ping,
-            vg_log:$vg_log,
-            vg_operator:$vg_operator
+            enabled:true
         } + $users') || return 1
 
     # 询问分流范围
@@ -10562,7 +10549,7 @@ vpngateStopAndRemove() {
     socks5OutboundPaths
     if [[ -f "$s5State/outbounds.json" ]]; then
         local ids
-        ids=$(jq -r '.nodes[] | select(.node_type=="vpngate_chain" or (.id|startswith("vpngate_"))) | .id' "$s5State/outbounds.json" 2>/dev/null)
+        ids=$(jq -r '.nodes[] | select(.node_type=="vpngate_chain" or (.id|startswith("vpngate_")) or (.id|startswith("vpngate-"))) | .id' "$s5State/outbounds.json" 2>/dev/null)
         if [[ -n "$ids" ]]; then
             while IFS= read -r id; do
                 [[ -n "$id" ]] || continue
