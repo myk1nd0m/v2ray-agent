@@ -10643,6 +10643,12 @@ vpngateShowCurrent() {
     mode=$(jq -r '.mode // ""' "$vgState" 2>/dev/null)
     updated=$(jq -r '.updated_at // ""' "$vgState" 2>/dev/null)
 
+    if [[ "$mode" == "direct" ]]; then
+        echoContent green "  出口类型: VPS 直连出口（VPNGate 链式出口未启用）"
+        echoContent green "  更新时间: ${updated}"
+        return 0
+    fi
+
     if [[ "$mode" == "multi-chain" ]]; then
         local activeCount core
         activeCount=$(jq -r '.active_count // 0' "$vgState" 2>/dev/null)
@@ -12400,11 +12406,105 @@ vpngateAutoMenu() {
     esac
 }
 
+
+# 当前链式出口是否启用（VPS 直连出口为其他选择）
+vpngateChainActive() {
+    vpngatePaths 2>/dev/null || true
+    local mode
+    mode=$(jq -r '.mode // ""' "${vgState:-/etc/v2ray-agent/vpngate/state.json}" 2>/dev/null)
+    if [[ "$mode" == "chain" || "$mode" == "multi-chain" ]]; then
+        return 0
+    fi
+    local suffix
+    suffix=$(vpngateChainSuffix 2>/dev/null || true)
+    [[ -n "$suffix" ]]
+}
+
+# 切换为 VPS 直连出口：停止/移除链式出口，保留普通直连订阅（与原有功能一致）
+vpngateSwitchToDirectExit() {
+    vpngateInit || return 1
+    echoContent skyBlue "\n===================== 切换 VPS 直连出口 =====================\n"
+    echoContent yellow "将停止/移除 VPNGate 链式出口；本机流量将通过 VPS 直连出口（普通直连模式，链式路由将不再生效）。"
+    echoContent yellow "原有订阅链接与节点不受影响；按需在账号管理中刷新订阅即可。"
+    local now
+    now=$(date '+%Y-%m-%d %H:%M:%S')
+    read -r -p "确认切换为 VPS 直连出口？[y/N]: " confirm
+    if [[ "$confirm" != "y" && "$confirm" != "Y" ]]; then
+        echoContent yellow " ---> 已取消"
+        return 0
+    fi
+    vpngateStopAndRemove || return 1
+    printf '%s\n' "{\"mode\":\"direct\",\"exit\":\"vps\",\"updated_at\":\"${now}\"}" > "$vgState"
+    chmod 600 "$vgState" 2>/dev/null || true
+    # 清理过期的链式出口独立订阅文件（链接与 VPS 直连订阅区分，链式出口关闭后不再适用）
+    rm -f /etc/v2ray-agent/subscribe/default/*-VGChain
+    echoContent green " ---> VPS 直连出口已生效（链式出口已停止/移除，原订阅链接不受影响）"
+    return 0
+}
+
+# 导出链式出口落地机节点订阅超链接（独立于普通订阅链接的 -VGChain 链接）
+vpngateShowChainSubscription() {
+    vpngateInit || return 1
+    readInstallType >/dev/null 2>&1 || true
+    readInstallProtocolType >/dev/null 2>&1 || true
+    readConfigHostPathUUID >/dev/null 2>&1 || true
+    if ! vpngateChainActive; then
+        echoContent red " ---> 当前未启用 VPNGate 链式出口（出口为 VPS 直连）"
+        echoContent yellow " ---> 请先在菜单 1/2 选择 VPNGate 节点并设置为链式出口"
+        return 1
+    fi
+    local users
+    users=$(collectAccountUsers) || {
+        echoContent red " ---> 读取账号失败"
+        return 1
+    }
+    selectAccountUser "${users}" || return 0
+    readNginxSubscribe
+    local subscribeSalt emailMd5 currentDomain publishDir
+    subscribeSalt=$(cat /etc/v2ray-agent/subscribe_local/subscribeSalt 2>/dev/null) || {
+        echoContent red " ---> 尚未初始化订阅服务或 salt 不存在，请先在账号管理中生成订阅"
+        return 1
+    }
+    emailMd5=$(printf '%s\n' "${accountSelectionKey}${subscribeSalt}" | md5sum | awk '{print $1}')
+    publishDir=/etc/v2ray-agent/subscribe
+    currentDomain=${currentHost}
+    if [[ -n "${subscribePort}" ]]; then
+        if [[ "${subscribeType}" == "http" ]]; then
+            currentDomain="$(getPublicIP):${subscribePort}"
+        else
+            currentDomain="${currentHost}:${subscribePort}"
+        fi
+    elif [[ -n "${currentDefaultPort}" && "${currentDefaultPort}" != "443" ]]; then
+        currentDomain="${currentHost}:${currentDefaultPort}"
+    fi
+    local vgFile="${publishDir}/default/${emailMd5}-VGChain"
+    if [[ ! -s "${vgFile}" ]]; then
+        echoContent yellow " ---> 未找到独立链式出口订阅文件（首次请在账号管理中生成/更新订阅）"
+        echoContent yellow " ---> 普通订阅超链接仍可正常使用"
+        return 1
+    fi
+    local vgURL="${subscribeType}://${currentDomain}/s/default/${emailMd5}-VGChain"
+    echoContent skyBlue "\n===================== 链式落地订阅（VPS 节点 → VPNGate 出口） =====================\n"
+    echoContent brightPurple "用户: ${accountSelectionKey}"
+    echoContent gray "节点链接与普通订阅一致；节点经 VPNGate 链式出口落地；与 VPS 直连订阅链接区分。"
+    echo
+    echoContent gold "订阅链接"
+    echoContent brightGreen "${vgURL}"
+    if [[ "${release}" != "alpine" ]] && command -v qrencode >/dev/null 2>&1; then
+        printf '%s\n' "${vgURL}" | qrencode -s 10 -m 1 -t UTF8
+        echo
+    fi
+    echoContent gold "在线二维码"
+    echoContent brightGreen "https://api.qrserver.com/v1/create-qr-code/?size=400x400&data=${vgURL}"
+    return 0
+}
+
 vpngateRoutingMenu() {
     vpngateInit || return 1
     echoContent skyBlue "\n功能 1/${totalProgress} : VPNGate分流（链式出口）"
     echoContent red "\n=============================================================="
     echoContent yellow "# VPNGate 是公共志愿者VPN节点，本功能会将其作为链式连接的末端出口"
+    echoContent yellow "# 出口类型：VPS 直连出口（普通直连）或 VPNGate 链式出口（链式末端出口）"
     echoContent yellow "# 工作方式：本机入站 -> Xray/sing-box路由 -> 本地SOCKS桥 -> OpenVPN(tun) -> VPNGate出口"
     echoContent yellow "# 节点命名带 [VG-Chain] 前缀，与普通直连节点区分"
     echoContent yellow "# 可按 国家/带宽/纯净度(分数)/Ping 筛选VPNGate节点"
@@ -12424,6 +12524,8 @@ vpngateRoutingMenu() {
     echoContent yellow "9.仅浏览/筛选节点（不设置链式）"
     echoContent yellow "10.自动优选/定时刷新(测速+纯净度)"
     echoContent yellow "11.重启全部VPNGate出口(启动OpenVPN/桥接)"
+    echoContent yellow "12.切换 VPS 直连出口（关闭链式出口，流量直连 VPS）"
+    echoContent yellow "13.导出链式出口落地机节点订阅超链接（独立链接）"
     read -r -p "请选择:" vgMenuChoice
 
     case "$vgMenuChoice" in
@@ -12538,6 +12640,12 @@ vpngateRoutingMenu() {
                 echoContent red " ---> 未找到桥接端口"
             fi
         fi
+        ;;
+    12)
+        vpngateSwitchToDirectExit
+        ;;
+    13)
+        vpngateShowChainSubscription
         ;;
     esac
 }
@@ -15054,6 +15162,27 @@ showUserSubscriptions() {
         echoContent gold "在线二维码\n"
         echoContent brightGreen "https://api.qrserver.com/v1/create-qr-code/?size=400x400&data=${subscriptionURL}"
     done
+    # 链式出口落地机节点订阅超链接（独立于直连订阅链接的 -VGChain 链接）
+    if [[ -s "${publishDir}/default/${emailMd5}-VGChain" ]] && vpngateChainActive; then
+        local vgURL="${subscriptionScheme}://${currentDomain}/s/default/${emailMd5}-VGChain"
+        local index
+        index=$((${#availableFormats[@]} + 1))
+        echo
+        echoContent white "=============================================================="
+        printf '\033[95m%02d\033[0m  ' "${index}"
+        echoContent skyBlue "链式出口专用订阅（落地机 = VPNGate 节点）"
+        echoContent gray "节点链接与普通订阅一致；节点经 VPNGate 链式出口落地，与 VPS 直连订阅链接区分。"
+        echo
+        echoContent gold "订阅链接\n"
+        echoContent brightGreen "${vgURL}"
+        echo
+        if [[ "${release}" != "alpine" ]] && command -v qrencode >/dev/null 2>&1; then
+            printf '%s\n' "${vgURL}" | qrencode -s 10 -m 1 -t UTF8
+            echo
+        fi
+        echoContent gold "在线二维码\n"
+        echoContent brightGreen "https://api.qrserver.com/v1/create-qr-code/?size=400x400&data=${vgURL}"
+    fi
     echo
     echoContent gray "复制链接或扫描二维码导入，请妥善保管订阅链接。"
 
@@ -15749,6 +15878,11 @@ subscribe() (
         rm -rf /etc/v2ray-agent/subscribe_local/clashMeta/*
         rm -rf /etc/v2ray-agent/subscribe_local/sing-box/*
         showAccounts >/dev/null || return 1
+        # 链式出口激活时，为落地机=VPNGate 节点的节点生成独立订阅链接（与 VPS 直连订阅区分）
+        local chainedExitActive=false
+        if vpngateChainActive; then
+            chainedExitActive=true
+        fi
         if [[ -n $(ls /etc/v2ray-agent/subscribe_local/default/) ]]; then
             if [[ -f "/etc/v2ray-agent/subscribe_remote/remoteSubscribeUrl" && -n $(cat "/etc/v2ray-agent/subscribe_remote/remoteSubscribeUrl") ]]; then
                 if [[ -z "${renewSalt}" ]]; then
@@ -15766,12 +15900,21 @@ subscribe() (
                 emailMd5=$(echo -n "${email}${subscribeSalt}"$'\n' | md5sum | awk '{print $1}')
 
                 cat "/etc/v2ray-agent/subscribe_local/default/${email}" >>"${subscribePublishPath}/default/${emailMd5}" || return 1
+                if [[ "${chainedExitActive}" == "true" ]]; then
+                    # 独立的链式出口落地机订阅文件（链接同源，文件名带 -VGChain 后缀）
+                    : >"${subscribePublishPath}/default/${emailMd5}-VGChain" || return 1
+                    cat "/etc/v2ray-agent/subscribe_local/default/${email}" >>"${subscribePublishPath}/default/${emailMd5}-VGChain" || return 1
+                fi
                 if [[ "${updateOtherSubscribeStatus}" == "y" ]]; then
                     updateRemoteSubscribe "${emailMd5}" "${email}" "${subscribePublishPath}"
                 fi
                 local base64Result
                 base64Result=$(base64 -w 0 "${subscribePublishPath}/default/${emailMd5}") || return 1
                 echo "${base64Result}" >"${subscribePublishPath}/default/${emailMd5}" || return 1
+                if [[ "${chainedExitActive}" == "true" ]]; then
+                    base64Result=$(base64 -w 0 "${subscribePublishPath}/default/${emailMd5}-VGChain") || return 1
+                    echo "${base64Result}" >"${subscribePublishPath}/default/${emailMd5}-VGChain" || return 1
+                fi
                 echoContent yellow "--------------------------------------------------------------"
                 local currentDomain=${currentHost}
 
