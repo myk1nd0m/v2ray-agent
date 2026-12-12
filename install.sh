@@ -10030,12 +10030,6 @@ vpngateInstallOpenVPN() {
 # $1 = preferred (可选)  $2 = 已预留/保留的端口（空格分隔）
 # 备用节点插槽编号区间（与在线槽位 1-5 不同，5 在线 + 5 备用）
 # 映射端口号: slot 1..19 → 31288 + slot（槽位 20 临时槽位，端口由调用方决定）
-vpngateBackupSlots() {
-    # 返回现有备用槽位列表（空格分隔）
-    [[ -f "$vgState" ]] || return 0
-    jq -r '(.backups // []) | .[].slot // empty' "$vgState" 2>/dev/null | tr '\n' ' '
-}
-
 # 由状态文件取备用节点端口列表（空格分隔）
 vpngateBackupPorts() {
     [[ -f "$vgState" ]] || return 0
@@ -10044,8 +10038,9 @@ vpngateBackupPorts() {
 
 # 找一个空闲备用槽位（6-10）；无空闲槽位返回 1
 vpngateBackupSlotFree() {
-    local slot=6
+    local slot=6 skip=${1:-}
     for slot in 6 7 8 9 10; do
+        [[ "$skip" == *" $slot "* ]] && continue
         local taken=false
         jq -e --argjson s "$slot" '(.slots // [])[] | select(.slot==$s)' "$vgState" 2>/dev/null | grep -q . && taken=true && continue
         jq -e --argjson s "$slot" '(.backups // [])[] | select(.slot==$s)' "$vgState" 2>/dev/null | grep -q . && taken=true && continue
@@ -10058,31 +10053,10 @@ vpngateBackupSlotFree() {
 
 # 备用节点部署（不启动服务，仅做配置+服务安装；后台可启用而无需再下载/探测/测速）
 # $1 = row  CSV row  $2 = backup slot  $3 = port
-vpngatePrepareBackupOne() {
-    local row=$1 slot=$2 port=$3
-    local binType ipR
-    binType=$(vpngateEnsureBridgeBinary) || return 1
-    ipR=$(vpngateSelectRowField "$row" 2)
-    vpngateUseSlot "$slot" || return 1
-    if ! vpngateDecodeRowToFile "$row" "$vgOvpn"; then
-        echoContent yellow " ---> 备用节点解码失败: ${ipR}"
-        return 1
-    fi
-    if ! vpngatePatchOvpn; then
-        echoContent yellow " ---> 备用节点配置修补失败: ${ipR}"
-        return 1
-    fi
-    vpngateInstallOpenVPN >/dev/null 2>&1 || return 1
-    if ! vpngateWriteBridgeConfig "$port" "$binType"; then
-        echoContent yellow " ---> 备用节点桥接配置失败: ${ipR}"
-        return 1
-    fi
-    printf '%s\n' "$port" > "$vgBridgePortFile"
-    if ! vpngateInstallServices "$port" "$binType"; then
-        echoContent yellow " ---> 备用节点服务安装失败: ${ipR}"
-        return 1
-    fi
-    # 禁用开机自启（启用时才开启）
+# 停掉备用槽位并禁用自启（启用时才开启）
+vpngateBackupCleanup() {
+    vpngateUseSlot "$1" || return 1
+    vpngateStopBridge >/dev/null 2>&1 || true
     if [[ "${release}" == "alpine" ]]; then
         rc-update del "${vgServiceOpenVPN}" default >/dev/null 2>&1 || true
         rc-update del "${vgServiceBridge}" default >/dev/null 2>&1 || true
@@ -10090,7 +10064,44 @@ vpngatePrepareBackupOne() {
         systemctl disable "${vgServiceOpenVPN}.service" >/dev/null 2>&1 || true
         systemctl disable "${vgServiceBridge}.service" >/dev/null 2>&1 || true
     fi
-    vpngateStopBridge >/dev/null 2>&1 || true
+    return 0
+}
+
+# 备用节点部署（不启动服务，仅做配置+服务安装；启用时才启动）
+# $1 = row  $2 = backup slot  $3 = port
+vpngatePrepareBackupOne() {
+    local row=$1 slot=$2 port=$3
+    local binType ipR
+    binType=$(vpngateEnsureBridgeBinary) || return 1
+    ipR=$(vpngateSelectRowField "$row" 2)
+    vpngateUseSlot "$slot" || return 1
+    if ! vpngateDecodeRowToFile "$row" "$vgOvpn"; then
+            echoContent yellow " ---> 备用节点解码失败: ${ipR}"
+        vpngateBackupCleanup "$slot"
+        return 1
+    fi
+    if ! vpngatePatchOvpn; then
+        echoContent yellow " ---> 备用节点配置修补失败: ${ipR}"
+        vpngateBackupCleanup "$slot"
+        return 1
+    fi
+    vpngateInstallOpenVPN >/dev/null 2>&1 || {
+        vpngateBackupCleanup "$slot"
+        return 1
+    }
+    if ! vpngateWriteBridgeConfig "$port" "$binType"; then
+        echoContent yellow " ---> 备用节点桥接配置失败: ${ipR}"
+        vpngateBackupCleanup "$slot"
+        return 1
+    fi
+    printf '%s\n' "$port" > "$vgBridgePortFile"
+    if ! vpngateInstallServices "$port" "$binType"; then
+        echoContent yellow " ---> 备用节点服务安装失败: ${ipR}"
+        vpngateBackupCleanup "$slot"
+        return 1
+    fi
+    # 禁用开机自启（启用时才开启）
+    vpngateBackupCleanup "$slot"
     echoContent green " ---> 备用节点已就绪: ${ipR} (slot=${slot}, port=${port})"
     return 0
 }
@@ -10108,10 +10119,30 @@ vpngateEnableBackupOne() {
         systemctl enable "${vgServiceBridge}.service" >/dev/null 2>&1 || true
     fi
     if ! vpngateStartBridge; then
+        # 启用失败：回滚自启，保持 standby 不自启
+        if [[ "${release}" == "alpine" ]]; then
+            rc-update del "${vgServiceOpenVPN}" default >/dev/null 2>&1 || true
+            rc-update del "${vgServiceBridge}" default >/dev/null 2>&1 || true
+        else
+            systemctl disable "${vgServiceOpenVPN}.service" >/dev/null 2>&1 || true
+            systemctl disable "${vgServiceBridge}.service" >/dev/null 2>&1 || true
+        fi
         return 1
     fi
     sleep 0.5
-    vpngateCheckBridge "$port"
+    if ! vpngateCheckBridge "$port"; then
+        # 启动后连不上：回滚自启并停桥，让调用方走重新部署
+        vpngateStopBridge >/dev/null 2>&1 || true
+        if [[ "${release}" == "alpine" ]]; then
+            rc-update del "${vgServiceOpenVPN}" default >/dev/null 2>&1 || true
+            rc-update del "${vgServiceBridge}" default >/dev/null 2>&1 || true
+        else
+            systemctl disable "${vgServiceOpenVPN}.service" >/dev/null 2>&1 || true
+            systemctl disable "${vgServiceBridge}.service" >/dev/null 2>&1 || true
+        fi
+        return 1
+    fi
+    return 0
 }
 
 vpngatePickFreePort() {
@@ -12227,8 +12258,7 @@ vpngateAutoSelectBest() {
     done < "$topFile"
 
     # 停掉未使用的槽位（含 temp slot）；备用槽位（6..10）由备用池维护
-    local usedSlot _bsSlotUsed _bsSlots
-    _bsSlots=$(jq -r '(.backups // []) | .[].slot // empty' "$vgState" 2>/dev/null | tr '\n' ' ')
+    local usedSlot
     for slot in 1 2 3 4 5 20; do
         local inUse=false
         for usedSlot in "${finalSlots[@]}"; do
@@ -12324,13 +12354,14 @@ vpngateAutoSelectBest() {
         local _liveIps=" "
         for _ip in "${finalIps[@]}"; do _liveIps="${_liveIps}${_ip} "; done
         local _bsReserved="$(vpngateBackupPorts) $(printf '%s ' "${finalPorts[@]}")"
+        local _bsUsedSlots=""
         while IFS=$'\t' read -r _dl _scoreR _pingR _lat _ipR _countryR _rowb _dlMbps _name; do
             [[ -z "$_ipR" || "$_ipR" == "-" ]] && continue
             [[ "$_liveIps" == *"$_ipR "* ]] && continue
             # 与现有备用 IP 去重
             if echo "$existingBackupsJson" | jq -e --arg ip "$_ipR" '.[] | select(.ip==$ip)' >/dev/null 2>&1; then continue; fi
             local _bsSlot
-            _bsSlot=$(vpngateBackupSlotFree) || { echoContent yellow " ---> 无空闲备用槽位，跳过备用部署"; break; }
+            _bsSlot=$(vpngateBackupSlotFree "$_bsUsedSlots") || { echoContent yellow " ---> 无空闲备用槽位，跳过备用部署"; break; }
             local _bsPort
             _bsPort=$(vpngatePickFreePort "$((31288 + _bsSlot))" "$_bsReserved")
             local _bsRow
@@ -12358,6 +12389,7 @@ vpngateAutoSelectBest() {
             local _time_bk
             _time_bk=$(date '+%Y-%m-%d %H:%M:%S')
             newBackupsJson=$(echo "$newBackupsJson" | jq -c                 --argjson slot "$_bsSlot" --argjson port "$_bsPort"                 --arg name "$_wName" --arg id "$_wId"                 --arg ip "$_wIp" --arg country "$_wCountry" --arg score "$_wScore" --arg ping "$_wPing"                 --arg dl "$_dl" --arg lat "$_lat" --arg rowb "$_rowb" --arg time "$_time_bk"                 '. + [{slot:$slot,port:$port,name:$name,node_id:$id,ip:$ip,country:$country,score:$score,ping_ms:$ping,download_bps:$dl,latency_s:$lat,row_b64:$rowb,measured_at:$time,status:"standby"}]')
+            _bsUsedSlots="${_bsUsedSlots} ${_bsSlot}"
             _bsReserved="${_bsReserved} ${_bsPort}"
             echoContent green " ---> 备用节点已部署: ${_wName} (slot=${_bsSlot}, port=${_bsPort})"
         done < "$measuredFile"
@@ -13061,6 +13093,10 @@ vpngateNodeWatchRun() {
                     echoContent green " ---> 槽位${sSlot} 已由备用节点顶替: ${_pName} (port=${_pPort})"
                 else
                     echoContent yellow " ---> 备用节点启用失败: ${_pName}（尝试重新测速部署）"
+                    # 备用已失效：从备用池移除（slot 释放供重新生成）
+                    backupsJson=$(echo "$backupsJson" | jq -c --arg pSlot "$_pSlot" '[.[] | select((.slot|tostring) != $pSlot)]' 2>/dev/null)
+                    [[ -n "$backupsJson" ]] || backupsJson='[]'
+                    vpngateBackupCleanup "$_pSlot" >/dev/null 2>&1 || true
                 fi
             fi
         fi
@@ -13116,14 +13152,20 @@ vpngateNodeWatchRun() {
     local needBackup=$(( backupCount - backupsLiveNow ))
     if (( needBackup > 0 )); then
         echoContent skyBlue " ---> 备用池补充：剩余 ${needBackup} 个目标"
+        local _bsUsedSlots=""
         for ((j=0; j<needBackup; j++)); do
             local _bsSlot
-            _bsSlot=$(vpngateBackupSlotFree) || { echoContent yellow " ---> 无空闲备用槽位，停止补充"; break; }
+            _bsSlot=$(vpngateBackupSlotFree "$_bsUsedSlots") || { echoContent yellow " ---> 无空闲备用槽位，停止补充"; break; }
             local _reservedBackups=""
             for _keptEntry in "${keptSlots[@]}"; do
                 [[ -n "$_keptEntry" ]] || continue
                 _keptPort=$(echo "$_keptEntry" | cut -d'|' -f2)
                 [[ -n "$_keptPort" ]] && _reservedBackups="${_reservedBackups} ${_keptPort}"
+            done
+            for _newEntry in "${newDeployments[@]}"; do
+                [[ -n "$_newEntry" ]] || continue
+                _newPort=$(echo "$_newEntry" | cut -d'|' -f2)
+                [[ -n "$_newPort" ]] && _reservedBackups="${_reservedBackups} ${_newPort}"
             done
             _reservedBackups="${_reservedBackups} $(echo "$backupsJson" | jq -r '.[].port // empty' 2>/dev/null | tr '\n' ' ')"
             local deployOut
@@ -13133,6 +13175,8 @@ vpngateNodeWatchRun() {
             if [[ ${rc} -ne 0 || ! -f "$deployOut" || -z "$(cat "$deployOut" 2>/dev/null)" ]]; then
                 echoContent yellow " ---> 备用节点补充失败（槽位${_bsSlot}），跳过"
                 rm -f "$deployOut"
+                # 清理：半成品 standby 不应留在服务里
+                vpngateBackupCleanup "$_bsSlot"
                 continue
             fi
             local _wPort _wDl _wLat _wRow
@@ -13141,16 +13185,9 @@ vpngateNodeWatchRun() {
             _wLat=$(head -1 "$deployOut" | cut -f3)
             _wRow=$(head -1 "$deployOut" | cut -f4-)
             rm -f "$deployOut"
+            _bsUsedSlots="${_bsUsedSlots} ${_bsSlot}"
             # 备用节点：停掉桥接，仅保留配置与服务（已安装但未启动）
-            vpngateUseSlot "$_bsSlot"
-            vpngateStopBridge >/dev/null 2>&1 || true
-            if [[ "${release}" == "alpine" ]]; then
-                rc-update del "${vgServiceOpenVPN}" default >/dev/null 2>&1 || true
-                rc-update del "${vgServiceBridge}" default >/dev/null 2>&1 || true
-            else
-                systemctl disable "${vgServiceOpenVPN}.service" >/dev/null 2>&1 || true
-                systemctl disable "${vgServiceBridge}.service" >/dev/null 2>&1 || true
-            fi
+            vpngateBackupCleanup "$_bsSlot"
             local _wIp _wCountry _wScore _wPing _wName _wId _wRowB64 _wTime
             _wIp=$(vpngateSelectRowField "$_wRow" 2)
             _wCountry=$(vpngateSelectRowField "$_wRow" 7)
