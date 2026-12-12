@@ -53,7 +53,7 @@ The script can use a VPNGate public node as the chain exit (OpenVPN + local SOCK
 3. Filter nodes by `country`, `minimum bandwidth (Mbps)`, `maximum ping (ms)`, and `minimum purity/score (Score)`, and sort by `score/ping/speed`.
 4. After selection, the script installs/configures OpenVPN and the local bridge automatically, then registers it as the chain exit (forward all / target match / default fallback).
 5. To export nodes, choose `6.Export VPNGate node subscription (link)`. It can export by filter and, when the subscription service is enabled, provides an accessible subscription URL (also writes local plain/Base64/CSV files).
-6. Use `3` to view status, `4` to test the exit, `5` to view logs, and `7` to stop/remove the chain routing.
+6. Use `3` to view status, `4` to test the exit, `5` to view logs, `7` to stop/remove the chain routing, and `11` to restart all VPNGate exits.
 7. For auto-selection, choose `10.Auto-select/scheduled refresh (speed+purity)`: it can test and pick the fastest/highest-purity N VPNGate exits (default 5, max 5) to stay online simultaneously, and can install a scheduled refresh (for example every 60 minutes).
 
 Notes:

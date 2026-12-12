@@ -10242,7 +10242,10 @@ vpngateStartBridge() {
             tail -n 20 "${vgLog}" 2>/dev/null || true
             return 1
         fi
-        systemctl restart "${svcBridge}.service" >/dev/null 2>&1 || true
+        systemctl stop "${svcBridge}.service" >/dev/null 2>&1 || true
+        systemctl reset-failed "${svcBridge}.service" >/dev/null 2>&1 || true
+        sleep 1
+        systemctl start "${svcBridge}.service" >/dev/null 2>&1 || true
         sleep 2
         if ! systemctl is-active --quiet "${svcBridge}.service" >/dev/null 2>&1; then
             # 再给一次机会：检查端口是否实际已监听
@@ -10691,7 +10694,76 @@ vpngateSetupChain() {
         desiredExitCount=${#candidates[@]}
     fi
 
-    echoContent skyBlue "\n ---> 已选择 ${#candidates[@]} 个VPNGate候选节点，将尝试建立 ${desiredExitCount} 个同时生效的出口"
+    # 检查与当前在线节点是否重复
+    local -a existingIps=() existingSlots=() existingNames=()
+    if [[ -f "$vgState" ]] && jq -e '.mode=="multi-chain" and (.slots|length)>0' "$vgState" >/dev/null 2>&1; then
+        local _slotCount _i
+        _slotCount=$(jq -r '.slots | length' "$vgState" 2>/dev/null)
+        [[ "$_slotCount" =~ ^[0-9]+$ ]] || _slotCount=0
+        for ((_i=0; _i<_slotCount; _i++)); do
+            local _eip _eslot _ename
+            _eip=$(jq -r ".slots[$_i].ip // \"\"" "$vgState" 2>/dev/null)
+            _eslot=$(jq -r ".slots[$_i].slot // \"\"" "$vgState" 2>/dev/null)
+            _ename=$(jq -r ".slots[$_i].name // \"\"" "$vgState" 2>/dev/null)
+            [[ -n "$_eslot" ]] || continue
+            existingSlots+=("$_eslot")
+            existingIps+=("$_eip")
+            existingNames+=("$_ename")
+        done
+    fi
+
+    local -a filteredCandidates=()
+    local dupCount=0
+    for line in "${candidates[@]}"; do
+        local _cip _cname
+        _cip=$(vpngateSelectRowField "$line" 2)
+        _cname=$(vpngatePrettyName "$line")
+        local isDup=false
+        local _j
+        for ((_j=0; _j<${#existingIps[@]}; _j++)); do
+            if [[ -n "$_cip" && -n "${existingIps[$_j]}" && "$_cip" == "${existingIps[$_j]}" ]]; then
+                echoContent yellow " ---> 已经有这个节点了: ${_cname} (${_cip})，跳过"
+                isDup=true
+                dupCount=$((dupCount+1))
+                break
+            fi
+        done
+        if [[ "$isDup" == "false" ]]; then
+            filteredCandidates+=("$line")
+        fi
+    done
+    candidates=("${filteredCandidates[@]}")
+
+    if (( ${#candidates[@]} == 0 )); then
+        echoContent yellow " ---> 选择的节点都已存在，无需重复添加"
+        return 0
+    fi
+    if (( desiredExitCount > ${#candidates[@]} )); then
+        desiredExitCount=${#candidates[@]}
+    fi
+
+    local appendMode="overwrite"
+    if (( ${#existingSlots[@]} > 0 )); then
+        echoContent yellow "\n检测到当前已有 ${#existingSlots[@]} 个VPNGate在线出口。"
+        echoContent yellow "1.追加在其它节点后面（保留现有，补充新节点）"
+        echoContent yellow "2.覆盖现有节点（清空后重新部署，只保留本次选择）"
+        read -r -p "请选择[1/2，默认2]:" appendChoice
+        if [[ "$appendChoice" == "1" ]]; then
+            appendMode="append"
+            # 追加模式下，总数上限5
+            local freeSlots=$((5 - ${#existingSlots[@]}))
+            if (( freeSlots <= 0 )); then
+                echoContent yellow " ---> 当前已有 5 个出口，无法追加。可选择覆盖模式。"
+                return 0
+            fi
+            if (( desiredExitCount > freeSlots )); then
+                echoContent yellow " ---> 追加模式最多再添加 ${freeSlots} 个出口（总上限5）"
+                desiredExitCount=$freeSlots
+            fi
+        fi
+    fi
+
+    echoContent skyBlue "\n ---> 已选择 ${#candidates[@]} 个VPNGate候选节点，将尝试建立 ${desiredExitCount} 个同时生效的出口（模式: ${appendMode}）"
 
     # 保存候选列表
     : > "$vgCandidates"
@@ -10709,7 +10781,69 @@ vpngateSetupChain() {
     tags=$(socks5OutboundChooseTags "$core" '[]') || return 1
     users=$(socks5OutboundChooseUsers "$core" "$tags" '[]') || return 1
 
-    local -a successRows=() successSlots=() successPorts=() successNames=() successIds=()
+    local -a keepExistingSlots=() keepExistingIds=() keepExistingNames=() keepExistingPorts=() keepExistingIps=() keepExistingDl=() keepExistingLat=() keepExistingScore=() keepExistingPing=() keepExistingCountries=()
+    if [[ "$appendMode" == "append" && -f "$vgState" ]] && jq -e '.mode=="multi-chain" and (.slots|length)>0' "$vgState" >/dev/null 2>&1; then
+        local _slotCount _i
+        _slotCount=$(jq -r '.slots | length' "$vgState" 2>/dev/null)
+        [[ "$_slotCount" =~ ^[0-9]+$ ]] || _slotCount=0
+        for ((_i=0; _i<_slotCount; _i++)); do
+            local _s _p _id _n _ip _dl _lat _score _ping _country
+            _s=$(jq -r ".slots[$_i].slot // \"\"" "$vgState" 2>/dev/null)
+            _p=$(jq -r ".slots[$_i].port // \"\"" "$vgState" 2>/dev/null)
+            _id=$(jq -r ".slots[$_i].node_id // \"\"" "$vgState" 2>/dev/null)
+            _n=$(jq -r ".slots[$_i].name // \"\"" "$vgState" 2>/dev/null)
+            _ip=$(jq -r ".slots[$_i].ip // \"\"" "$vgState" 2>/dev/null)
+            _dl=$(jq -r ".slots[$_i].download_bps // \"0\"" "$vgState" 2>/dev/null)
+            _lat=$(jq -r ".slots[$_i].latency_s // \"9999\"" "$vgState" 2>/dev/null)
+            _score=$(jq -r ".slots[$_i].score // \"0\"" "$vgState" 2>/dev/null)
+            _ping=$(jq -r ".slots[$_i].ping_ms // \"9999\"" "$vgState" 2>/dev/null)
+            _country=$(jq -r ".slots[$_i].country // \"\"" "$vgState" 2>/dev/null)
+            [[ -n "$_s" ]] || continue
+            keepExistingSlots+=("$_s")
+            keepExistingPorts+=("$_p")
+            keepExistingIds+=("$_id")
+            keepExistingNames+=("$_n")
+            keepExistingIps+=("$_ip")
+            keepExistingDl+=("$_dl")
+            keepExistingLat+=("$_lat")
+            keepExistingScore+=("$_score")
+            keepExistingPing+=("$_ping")
+            keepExistingCountries+=("$_country")
+        done
+        echoContent green " ---> 追加模式：将保留现有 ${#keepExistingSlots[@]} 个出口"
+    else
+        # 覆盖模式：清理旧的VPNGate出口/路由
+        if (( ${#existingSlots[@]} > 0 )) || [[ -f "$vgState" ]]; then
+            echoContent yellow " ---> 覆盖模式：清理旧VPNGate出口..."
+            for slot in 1 2 3 4 5 9; do
+                vpngateUseSlot "$slot"
+                vpngateStopBridge >/dev/null 2>&1 || true
+            done
+            socks5OutboundPaths
+            if [[ -f "$s5State/outbounds.json" ]]; then
+                local _oldIds
+                _oldIds=$(jq -r '.nodes[] | select((.id|startswith("vpngate_")) or (.id|startswith("vpngate-"))) | .id' "$s5State/outbounds.json" 2>/dev/null)
+                if [[ -n "$_oldIds" ]]; then
+                    while IFS= read -r _oid; do
+                        [[ -n "$_oid" ]] || continue
+                        socks5OutboundTransaction socks5OutboundDelete node "$_oid" >/dev/null 2>&1 || true
+                    done <<<"$_oldIds"
+                fi
+            fi
+            if [[ -f "$s5State/routes.json" ]]; then
+                local _oldRids
+                _oldRids=$(jq -r '.routes[] | select(.id|startswith("route-vg-")) | .id' "$s5State/routes.json" 2>/dev/null)
+                if [[ -n "$_oldRids" ]]; then
+                    while IFS= read -r _rid; do
+                        [[ -n "$_rid" ]] || continue
+                        socks5OutboundTransaction socks5OutboundDelete route "$_rid" >/dev/null 2>&1 || true
+                    done <<<"$_oldRids"
+                fi
+            fi
+        fi
+    fi
+
+    local -a successRows=() successSlots=() successPorts=() successNames=() successIds=() successIps=() successCountries=() successDl=() successLat=() successScore=() successPing=()
     local idx=0 okCount=0
     local row country ip ping speed score logType
 
@@ -10732,7 +10866,28 @@ vpngateSetupChain() {
         fi
         echoContent green " ---> 连通性测试通过"
 
-        local slot=$((okCount+1))
+        # 分配空闲槽位
+        local slot=""
+        local _s
+        for _s in 1 2 3 4 5; do
+            local _used=false
+            local _es
+            for _es in "${keepExistingSlots[@]}"; do
+                [[ "$_es" == "$_s" ]] && _used=true && break
+            done
+            local _ss
+            for _ss in "${successSlots[@]}"; do
+                [[ "$_ss" == "$_s" ]] && _used=true && break
+            done
+            if [[ "$_used" == "false" ]]; then
+                slot="$_s"
+                break
+            fi
+        done
+        if [[ -z "$slot" ]]; then
+            echoContent yellow " ---> 无空闲槽位，停止添加"
+            break
+        fi
         vpngateUseSlot "$slot"
         local port
         port=$(vpngatePickBridgePort "$((31288 + slot))")
@@ -10751,15 +10906,40 @@ vpngateSetupChain() {
 
         echoContent skyBlue " ---> 正在启动 OpenVPN + 本地SOCKS桥接(槽位 ${slot}, 端口 ${port})..."
         vpngateStopBridge
-        if ! vpngateStartBridge; then
-            echoContent yellow " ---> 节点 ${ip} 启动失败，自动尝试下一个"
+        sleep 1
+        local startOk=false
+        local tryN
+        for tryN in 1 2; do
+            if (( tryN > 1 )); then
+                echoContent yellow " ---> 端口/启动冲突，换端口重试(${tryN}/2)..."
+                vpngateStopBridge
+                sleep 1
+                local newPort=$((port + tryN - 1))
+                local _np
+                for _np in $(seq "$newPort" $((newPort + 15))); do
+                    if ! ss -ltn 2>/dev/null | awk '{print $4}' | grep -q ":${_np}$"; then
+                        newPort="$_np"
+                        break
+                    fi
+                done
+                port="$newPort"
+                printf '%s\n' "$port" > "$vgBridgePortFile"
+                vpngateWriteBridgeConfig "$port" "$binType" || { startOk=false; break; }
+                vpngateInstallServices "$port" "$binType" || { startOk=false; break; }
+            fi
+            if vpngateStartBridge; then
+                sleep 2
+                if vpngateCheckBridge "$port"; then
+                    startOk=true
+                    break
+                fi
+                echoContent yellow " ---> 节点 ${ip} 桥接检查失败，准备重试"
+            fi
             vpngateStopBridge
-            continue
-        fi
-
-        sleep 2
-        if ! vpngateCheckBridge "$port"; then
-            echoContent yellow " ---> 节点 ${ip} 桥接检查失败，自动尝试下一个"
+            sleep 1
+        done
+        if [[ "$startOk" != "true" ]]; then
+            echoContent yellow " ---> 节点 ${ip} 启动/桥接失败，自动尝试下一个"
             echoContent yellow " ---> 可查看日志: tail -n 50 ${vgLog}"
             echoContent yellow " ---> 可查看日志: tail -n 50 ${vgBridgeLog}"
             vpngateStopBridge
@@ -10770,6 +10950,12 @@ vpngateSetupChain() {
         if vpngateTestChain "$port"; then
             _vgTestOk=true
         fi
+        local mMeasure mDl mLat
+        mMeasure=$(vpngateMeasureExit "$port" 2>/dev/null || echo "9999 0")
+        mLat=$(echo "$mMeasure" | awk '{print $1}')
+        mDl=$(echo "$mMeasure" | awk '{print $2}')
+        [[ -z "$mDl" ]] && mDl="0"
+        [[ -z "$mLat" ]] && mLat="9999"
         if [[ "${_vgTestOk}" != "true" && $((desiredExitCount - okCount)) -lt $(( ${#candidates[@]} - idx + 1 )) ]]; then
             echoContent yellow " ---> 节点 ${ip} 出口测试失败，自动尝试下一个"
             vpngateStopBridge
@@ -10789,7 +10975,14 @@ vpngateSetupChain() {
         successPorts+=("$port")
         successNames+=("$nodeName")
         successIds+=("$nodeId")
+        successIps+=("$ip")
+        successCountries+=("$country")
+        successDl+=("${mDl}")
+        successLat+=("${mLat}")
+        successScore+=("$score")
+        successPing+=("$ping")
         okCount=$((okCount+1))
+        vpngateMarkUsedNode "$ip" "$country" "$score" "0" "$ping" "$nodeName" "manual_deployed"
         echoContent green " ---> 出口已就绪: ${nodeName} (127.0.0.1:${port}, ${vgTun})"
     done
 
@@ -10798,11 +10991,42 @@ vpngateSetupChain() {
         return 1
     fi
 
+    # 组装最终节点列表（追加模式包含现有节点）
+    local -a finalIds=() finalNames=() finalPorts=() finalSlotsArr=() finalIps=() finalCountries=() finalDl=() finalLat=() finalScoreArr=() finalPingArr=()
+    if [[ "$appendMode" == "append" ]]; then
+        local _i
+        for ((_i=0; _i<${#keepExistingIds[@]}; _i++)); do
+            finalIds+=("${keepExistingIds[$_i]}")
+            finalNames+=("${keepExistingNames[$_i]}")
+            finalPorts+=("${keepExistingPorts[$_i]}")
+            finalSlotsArr+=("${keepExistingSlots[$_i]}")
+            finalIps+=("${keepExistingIps[$_i]}")
+            finalCountries+=("${keepExistingCountries[$_i]}")
+            finalDl+=("${keepExistingDl[$_i]}")
+            finalLat+=("${keepExistingLat[$_i]}")
+            finalScoreArr+=("${keepExistingScore[$_i]}")
+            finalPingArr+=("${keepExistingPing[$_i]}")
+        done
+    fi
+    local _i
+    for ((_i=0; _i<okCount; _i++)); do
+        finalIds+=("${successIds[$_i]}")
+        finalNames+=("${successNames[$_i]}")
+        finalPorts+=("${successPorts[$_i]}")
+        finalSlotsArr+=("${successSlots[$_i]}")
+        finalIps+=("${successIps[$_i]}")
+        finalCountries+=("${successCountries[$_i]}")
+        finalDl+=("${successDl[$_i]}")
+        finalLat+=("${successLat[$_i]}")
+        finalScoreArr+=("${successScore[$_i]}")
+        finalPingArr+=("${successPing[$_i]}")
+    done
+
     # 注册节点到 socks5Outbound（多出口）
-    echoContent skyBlue "\n ---> 正在注册 ${okCount} 个VPNGate出口节点..."
+    echoContent skyBlue "\n ---> 正在注册 ${#finalIds[@]} 个VPNGate出口节点..."
     local i
-    for ((i=0; i<okCount; i++)); do
-        local nRow="${successRows[$i]}" nPort="${successPorts[$i]}" nName="${successNames[$i]}" nId="${successIds[$i]}" nSlot="${successSlots[$i]}"
+    for ((i=0; i<${#finalIds[@]}; i++)); do
+        local nPort="${finalPorts[$i]}" nName="${finalNames[$i]}" nId="${finalIds[$i]}"
         local node
         node=$(jq -n --arg id "$nId" --arg name "$nName" --arg server "127.0.0.1" \
             --arg core "$core" --argjson port "$nPort" \
@@ -10828,18 +11052,29 @@ vpngateSetupChain() {
 
     case "$routeMode" in
     1)
+        # 清理旧的自动路由（覆盖模式已清理；追加模式也重建路由以包含全部节点）
+        if [[ -f "$s5State/routes.json" ]]; then
+            local _oldRids
+            _oldRids=$(jq -r '.routes[] | select(.id|startswith("route-vg-")) | .id' "$s5State/routes.json" 2>/dev/null)
+            if [[ -n "$_oldRids" ]]; then
+                while IFS= read -r _rid; do
+                    [[ -n "$_rid" ]] || continue
+                    socks5OutboundTransaction socks5OutboundDelete route "$_rid" >/dev/null 2>&1 || true
+                done <<<"$_oldRids"
+            fi
+        fi
         # 将所选入站按顺序分配到多个出口
         local tagCount
         tagCount=$(echo "$tags" | jq 'length')
         if (( tagCount == 0 )); then
             # 没有具体入站，退化为默认出口
-            socks5OutboundTransaction socks5OutboundSetDefault "$core" "${successIds[0]}" || true
+            socks5OutboundTransaction socks5OutboundSetDefault "$core" "${finalIds[0]}" || true
         else
             for ((i=0; i<tagCount; i++)); do
                 local oneTag oneTags oneNodeId oneRouteId oneRoute filteredUsers
                 oneTag=$(echo "$tags" | jq -r ".[$i]")
                 oneTags=$(jq -n --arg t "$oneTag" '[$t]')
-                oneNodeId="${successIds[$((i % okCount))]}"
+                oneNodeId="${finalIds[$((i % ${#finalIds[@]}))]}"
                 oneRouteId="route-vg-$(date +%s)-$RANDOM-$i"
                 filteredUsers=$(echo "$users" | jq -c --arg tag "$oneTag" 'if .user_mode=="selected" then .user_refs=[.user_refs[]|select(.inbound_tag==$tag)] | if (.user_refs|length)==0 then {user_mode:"all",user_refs:[]} else . end else . end')
                 oneRoute=$(jq -n --arg id "$oneRouteId" --arg core "$core" --arg node "$oneNodeId" \
@@ -10850,19 +11085,39 @@ vpngateSetupChain() {
         fi
         ;;
     2)
+        if [[ -f "$s5State/routes.json" ]]; then
+            local _oldRids
+            _oldRids=$(jq -r '.routes[] | select(.id|startswith("route-vg-")) | .id' "$s5State/routes.json" 2>/dev/null)
+            if [[ -n "$_oldRids" ]]; then
+                while IFS= read -r _rid; do
+                    [[ -n "$_rid" ]] || continue
+                    socks5OutboundTransaction socks5OutboundDelete route "$_rid" >/dev/null 2>&1 || true
+                done <<<"$_oldRids"
+            fi
+        fi
         if jq -e '(.|length)==0' <<<"$tags" >/dev/null 2>&1 && jq -e '.user_mode=="all"' <<<"$users" >/dev/null 2>&1; then
-            socks5OutboundTransaction socks5OutboundSetDefault "$core" "${successIds[0]}" || true
+            socks5OutboundTransaction socks5OutboundSetDefault "$core" "${finalIds[0]}" || true
         else
             local routeId route
             routeId="route-vg-$(date +%s)-$RANDOM"
-            route=$(jq -n --arg id "$routeId" --arg core "$core" --arg node "${successIds[0]}" \
+            route=$(jq -n --arg id "$routeId" --arg core "$core" --arg node "${finalIds[0]}" \
                 --argjson tags "$tags" --argjson users "$users" '
                 {id:$id,core:$core,scope:"all",inbound_tags:$tags,outbound_node:$node,priority:100,enabled:true,domains:[],rule_sets:[],ip_cidrs:[]}+$users')
-            socks5OutboundTransaction socks5OutboundEditNode "$(jq -n --arg id "${successIds[0]}" --arg name "${successNames[0]}" --arg server "127.0.0.1" --arg core "$core" --argjson port "${successPorts[0]}" --argjson tags "$tags" --argjson users "$users" '{id:$id,name:$name,server:$server,server_port:$port,version:"5",username:"",password:"",inbound_tags:$tags,inbound_core:$core,enabled:true}+$users')" "false" "$route" || true
+            socks5OutboundTransaction socks5OutboundEditNode "$(jq -n --arg id "${finalIds[0]}" --arg name "${finalNames[0]}" --arg server "127.0.0.1" --arg core "$core" --argjson port "${finalPorts[0]}" --argjson tags "$tags" --argjson users "$users" '{id:$id,name:$name,server:$server,server_port:$port,version:"5",username:"",password:"",inbound_tags:$tags,inbound_core:$core,enabled:true}+$users')" "false" "$route" || true
         fi
         ;;
     3)
-        socks5OutboundTransaction socks5OutboundSetDefault "$core" "${successIds[0]}" || true
+        if [[ -f "$s5State/routes.json" ]]; then
+            local _oldRids
+            _oldRids=$(jq -r '.routes[] | select(.id|startswith("route-vg-")) | .id' "$s5State/routes.json" 2>/dev/null)
+            if [[ -n "$_oldRids" ]]; then
+                while IFS= read -r _rid; do
+                    [[ -n "$_rid" ]] || continue
+                    socks5OutboundTransaction socks5OutboundDelete route "$_rid" >/dev/null 2>&1 || true
+                done <<<"$_oldRids"
+            fi
+        fi
+        socks5OutboundTransaction socks5OutboundSetDefault "$core" "${finalIds[0]}" || true
         ;;
     0)
         ;;
@@ -10872,16 +11127,29 @@ vpngateSetupChain() {
     local now
     now=$(date '+%Y-%m-%d %H:%M:%S')
     local slotsJson="[]"
-    for ((i=0; i<okCount; i++)); do
-        slotsJson=$(echo "$slotsJson" | jq --argjson slot "${successSlots[$i]}" --arg port "${successPorts[$i]}" --arg name "${successNames[$i]}" --arg id "${successIds[$i]}" --argjson idx "$((i+1))" '. + [{slot:$slot,port:($port|tonumber),name:$name,node_id:$id,candidate_index:$idx}]')
+    local _i
+    for ((_i=0; _i<${#finalIds[@]}; _i++)); do
+        slotsJson=$(echo "$slotsJson" | jq \
+            --argjson slot "${finalSlotsArr[$_i]}" \
+            --arg port "${finalPorts[$_i]}" \
+            --arg name "${finalNames[$_i]}" \
+            --arg id "${finalIds[$_i]}" \
+            --arg dl "${finalDl[$_i]:-0}" \
+            --arg lat "${finalLat[$_i]:-0}" \
+            --arg score "${finalScoreArr[$_i]:-0}" \
+            --arg ping "${finalPingArr[$_i]:-0}" \
+            --arg ip "${finalIps[$_i]:-}" \
+            --arg country "${finalCountries[$_i]:-}" \
+            '. + [{slot:$slot,port:($port|tonumber),name:$name,node_id:$id,download_bps:$dl,latency_s:$lat,score:$score,ping_ms:$ping,ip:$ip,country:$country}]')
     done
-    jq -n --arg time "$now" --arg core "$core" --argjson count "$okCount" --argjson slots "$slotsJson" \
-        '{mode:"multi-chain",updated_at:$time,core:$core,active_count:$count,slots:$slots,candidate_index:1,candidate_total:'"${#candidates[@]}"'}' > "$vgState"
+    jq -n --arg time "$now" --arg core "$core" --argjson count "${#finalIds[@]}" --argjson slots "$slotsJson" \
+        --argjson tags "$tags" --argjson users "$users" --arg mode "multi-chain" \
+        '{mode:$mode,updated_at:$time,core:$core,active_count:$count,slots:$slots,tags:$tags,user_mode:$users.user_mode,user_refs:$users.user_refs,candidate_index:1,candidate_total:'"${#candidates[@]}"'}' > "$vgState"
     chmod 600 "$vgState"
 
-    echoContent green "\n ---> VPNGate多出口链式连接设置完成（${okCount} 个出口同时生效）"
+    echoContent green "\n ---> VPNGate多出口链式连接设置完成（${#finalIds[@]} 个出口同时生效）"
     echoContent yellow " ---> 可在 Xray/Sing-box 路由中看到多个 VG-Chain 出口节点；不同入站可走不同出口以对比速度/纯净度。"
-    echoContent yellow " ---> 菜单 8 可切换候选节点；如需重建出口请重新执行本菜单。"
+    echoContent yellow " ---> 菜单 10 可自动测速优选并定时刷新；如需重建出口请重新执行本菜单。"
 }
 vpngateStopAndRemove() {
     vpngateInit || return 1
@@ -11640,6 +11908,17 @@ vpngateAutoSelectBest() {
         return 1
     fi
 
+    # 确保最终槽位服务在运行（保留的 incumbent 也做一次兜底）
+    local _si
+    for ((_si=0; _si<${#finalSlots[@]}; _si++)); do
+        vpngateUseSlot "${finalSlots[$_si]}"
+        if ! ip link show "${vgTun}" >/dev/null 2>&1 || ! ss -ltn 2>/dev/null | awk '{print $4}' | grep -q ":${finalPorts[$_si]}$"; then
+            echoContent yellow " ---> 检测到出口 ${finalNames[$_si]} 未运行，尝试重启..."
+            vpngateStartBridge >/dev/null 2>&1 || true
+            sleep 2
+        fi
+    done
+
     # 清理旧的自动分配路由
     socks5OutboundPaths
     if [[ -f "$s5State/routes.json" ]]; then
@@ -11799,14 +12078,40 @@ vpngateSwitchNext() {
 
         echoContent skyBlue " ---> 正在启动 OpenVPN + 本地SOCKS桥接..."
         vpngateStopBridge
-        if ! vpngateStartBridge; then
-            echoContent yellow " ---> 节点 ${ip} 启动失败，跳过"
+        sleep 1
+        local startOk=false
+        local tryN
+        for tryN in 1 2; do
+            if (( tryN > 1 )); then
+                echoContent yellow " ---> 端口/启动冲突，换端口重试(${tryN}/2)..."
+                vpngateStopBridge
+                sleep 1
+                local newPort=$((port + tryN - 1))
+                local _np
+                for _np in $(seq "$newPort" $((newPort + 15))); do
+                    if ! ss -ltn 2>/dev/null | awk '{print $4}' | grep -q ":${_np}$"; then
+                        newPort="$_np"
+                        break
+                    fi
+                done
+                port="$newPort"
+                printf '%s\n' "$port" > "$vgBridgePortFile"
+                vpngateWriteBridgeConfig "$port" "$binType" || { startOk=false; break; }
+                vpngateInstallServices "$port" "$binType" || { startOk=false; break; }
+            fi
+            if vpngateStartBridge; then
+                sleep 2
+                if vpngateCheckBridge "$port"; then
+                    startOk=true
+                    break
+                fi
+                echoContent yellow " ---> 节点 ${ip} 桥接检查失败，准备重试"
+            fi
             vpngateStopBridge
-            continue
-        fi
-        sleep 2
-        if ! vpngateCheckBridge "$port"; then
-            echoContent yellow " ---> 节点 ${ip} 桥接检查失败，跳过"
+            sleep 1
+        done
+        if [[ "$startOk" != "true" ]]; then
+            echoContent yellow " ---> 节点 ${ip} 启动/桥接失败，跳过"
             vpngateStopBridge
             continue
         fi
@@ -11985,6 +12290,7 @@ vpngateRoutingMenu() {
     echoContent yellow "8.切换到下一个可用候选节点"
     echoContent yellow "9.仅浏览/筛选节点（不设置链式）"
     echoContent yellow "10.自动优选/定时刷新(测速+纯净度)"
+    echoContent yellow "11.重启全部VPNGate出口(启动OpenVPN/桥接)"
     read -r -p "请选择:" vgMenuChoice
 
     case "$vgMenuChoice" in
@@ -12063,6 +12369,42 @@ vpngateRoutingMenu() {
         ;;
     10)
         vpngateAutoMenu
+        ;;
+    11)
+        vpngateInit || return 0
+        if [[ ! -f "$vgState" ]]; then
+            echoContent red " ---> 尚未配置VPNGate链式出口"
+            return 0
+        fi
+        local _mode
+        _mode=$(jq -r '.mode // ""' "$vgState" 2>/dev/null)
+        if [[ "$_mode" == "multi-chain" ]]; then
+            local _slotCount _i
+            _slotCount=$(jq -r '.slots | length' "$vgState" 2>/dev/null)
+            [[ "$_slotCount" =~ ^[0-9]+$ ]] || _slotCount=0
+            for ((_i=0; _i<_slotCount; _i++)); do
+                local _slot _port _name
+                _slot=$(jq -r ".slots[$_i].slot // \"\"" "$vgState" 2>/dev/null)
+                _port=$(jq -r ".slots[$_i].port // \"\"" "$vgState" 2>/dev/null)
+                _name=$(jq -r ".slots[$_i].name // \"\"" "$vgState" 2>/dev/null)
+                [[ -n "$_slot" ]] || continue
+                echoContent skyBlue " ---> 重启出口 ${_slot}: ${_name}"
+                vpngateUseSlot "$_slot"
+                vpngateStartBridge || echoContent yellow " ---> 出口 ${_slot} 启动失败，请查看日志"
+                if [[ -n "$_port" ]]; then
+                    vpngateCheckBridge "$_port" || true
+                fi
+            done
+        else
+            local _port
+            _port=$(jq -r '.bridge_port // empty' "$vgState" 2>/dev/null)
+            if [[ -n "$_port" ]]; then
+                vpngateStartBridge || echoContent yellow " ---> 启动失败，请查看日志"
+                vpngateCheckBridge "$_port" || true
+            else
+                echoContent red " ---> 未找到桥接端口"
+            fi
+        fi
         ;;
     esac
 }
