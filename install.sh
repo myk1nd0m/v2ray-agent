@@ -12407,7 +12407,7 @@ vpngateAutoMenu() {
 }
 
 
-# 当前链式出口是否启用（VPS 直连出口为其他选择）
+# 当前链式出口是否启用（VPS 直连出口与链式出口可同时存在，直连始终生效）
 vpngateChainActive() {
     vpngatePaths 2>/dev/null || true
     local mode
@@ -12418,28 +12418,6 @@ vpngateChainActive() {
     local suffix
     suffix=$(vpngateChainSuffix 2>/dev/null || true)
     [[ -n "$suffix" ]]
-}
-
-# 切换为 VPS 直连出口：停止/移除链式出口，保留普通直连订阅（与原有功能一致）
-vpngateSwitchToDirectExit() {
-    vpngateInit || return 1
-    echoContent skyBlue "\n===================== 切换 VPS 直连出口 =====================\n"
-    echoContent yellow "将停止/移除 VPNGate 链式出口；本机流量将通过 VPS 直连出口（普通直连模式，链式路由将不再生效）。"
-    echoContent yellow "原有订阅链接与节点不受影响；按需在账号管理中刷新订阅即可。"
-    local now
-    now=$(date '+%Y-%m-%d %H:%M:%S')
-    read -r -p "确认切换为 VPS 直连出口？[y/N]: " confirm
-    if [[ "$confirm" != "y" && "$confirm" != "Y" ]]; then
-        echoContent yellow " ---> 已取消"
-        return 0
-    fi
-    vpngateStopAndRemove || return 1
-    printf '%s\n' "{\"mode\":\"direct\",\"exit\":\"vps\",\"updated_at\":\"${now}\"}" > "$vgState"
-    chmod 600 "$vgState" 2>/dev/null || true
-    # 清理过期的链式出口独立订阅文件（链接与 VPS 直连订阅区分，链式出口关闭后不再适用）
-    rm -f /etc/v2ray-agent/subscribe/default/*-VGChain
-    echoContent green " ---> VPS 直连出口已生效（链式出口已停止/移除，原订阅链接不受影响）"
-    return 0
 }
 
 # 导出链式出口落地机节点订阅超链接（独立于普通订阅链接的 -VGChain 链接）
@@ -12504,7 +12482,7 @@ vpngateRoutingMenu() {
     echoContent skyBlue "\n功能 1/${totalProgress} : VPNGate分流（链式出口）"
     echoContent red "\n=============================================================="
     echoContent yellow "# VPNGate 是公共志愿者VPN节点，本功能会将其作为链式连接的末端出口"
-    echoContent yellow "# 出口类型：VPS 直连出口（普通直连）或 VPNGate 链式出口（链式末端出口）"
+    echoContent yellow "# 出口类型：VPS 直连出口（普通直连）与 VPNGate 链式出口（链式末端出口）可同时存在"
     echoContent yellow "# 工作方式：本机入站 -> Xray/sing-box路由 -> 本地SOCKS桥 -> OpenVPN(tun) -> VPNGate出口"
     echoContent yellow "# 节点命名带 [VG-Chain] 前缀，与普通直连节点区分"
     echoContent yellow "# 可按 国家/带宽/纯净度(分数)/Ping 筛选VPNGate节点"
@@ -12524,8 +12502,7 @@ vpngateRoutingMenu() {
     echoContent yellow "9.仅浏览/筛选节点（不设置链式）"
     echoContent yellow "10.自动优选/定时刷新(测速+纯净度)"
     echoContent yellow "11.重启全部VPNGate出口(启动OpenVPN/桥接)"
-    echoContent yellow "12.切换 VPS 直连出口（关闭链式出口，流量直连 VPS）"
-    echoContent yellow "13.导出链式出口落地机节点订阅超链接（独立链接）"
+    echoContent yellow "12.导出链式出口落地机节点订阅超链接（独立链接）"
     read -r -p "请选择:" vgMenuChoice
 
     case "$vgMenuChoice" in
@@ -12642,9 +12619,6 @@ vpngateRoutingMenu() {
         fi
         ;;
     12)
-        vpngateSwitchToDirectExit
-        ;;
-    13)
         vpngateShowChainSubscription
         ;;
     esac
@@ -15125,6 +15099,7 @@ showUserSubscriptions() {
     echoContent skyBlue "=============================================================="
     echoContent brightPurple "\n用户订阅"
     printf '\n用户 \033[93m%s\033[0m  /  可用订阅 \033[93m%s\033[0m 种' "${subscriptionUser}" "${#availableFormats[@]}"
+    echoContent gray "（VPS 直连出口链接（普通直连））"
     if [[ ${#availableFormats[@]} -eq 0 ]]; then
         echoContent yellow "  该用户尚无已生成的订阅文件，请先使用 6.生成/更新订阅。"
         return 1

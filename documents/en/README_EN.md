@@ -18,7 +18,7 @@ An installation and management script for Xray-core and sing-box, with regular h
 *   **TLS and Reality:** TLS protocols can use acme.sh for automatic certificate issuance and renewal; Reality supports deployment without a domain.
 *   **Easy Management:** Provides menus for users, configurations, core versions, logs, and certificates, with QR codes and client node output.
 *   **Subscription Support:** Generates and manages subscription links, including remote subscription configuration.
-*   **Traffic Routing:** Provides WARP/WireGuard (IPv4/IPv6), IPv6, SOCKS5, DNS, VMess+WS, and SNI reverse-proxy routing, plus VPNGate public nodes as chain exits (filterable by country, bandwidth, purity/score, and ping). Exit type supports VPS direct exit and VPNGate chain exit; while chained, an independent chain-exit landing-machine subscription URL (-VGChain) is available.
+*   **Traffic Routing:** Provides WARP/WireGuard (IPv4/IPv6), IPv6, SOCKS5, DNS, VMess+WS, and SNI reverse-proxy routing, plus VPNGate public nodes as chain exits (filterable by country, bandwidth, purity/score, and ping). The VPS direct exit and VPNGate chain exit can coexist simultaneously; while chained, an independent chain-exit landing-machine subscription URL (-VGChain) is available.
 *   **Network Policy Management:** Supports Hysteria2 port hopping, domain blacklists, and BT/P2P download restrictions.
 *   **Docker Reality:** Runs VLESS-Reality in Docker without a domain, with Vision, XHTTP, or combined modes and both interactive and CLI operation.
 *   **For more content, please visit the [Official Website](https://www.v2ray-agent.com/categories/jiao-cheng), [Backup](https://www.592083.com/categories/jiao-cheng)**
@@ -53,18 +53,17 @@ The script can use a VPNGate public node as the chain exit (OpenVPN + local SOCK
 3. Filter nodes by `country`, `minimum bandwidth (Mbps)`, `maximum ping (ms)`, and `minimum purity/score (Score)`, and sort by `score/ping/speed`.
 4. After selection, the script installs/configures OpenVPN and the local bridge automatically, then registers it as the chain exit (forward all / target match / default fallback).
 5. To export nodes, choose `6.Export VPNGate node subscription (link)`. It can export by filter and, when the subscription service is enabled, provides an accessible subscription URL (also writes local plain/Base64/CSV files).
-6. Use `3` to view status, `4` to test the exit, `5` to view logs, `7` to stop/remove the chain routing, and `11` to restart all VPNGate exits.
+6. Use `3` to view status, `4` to test the exit, `5` to view logs, `7` to stop/remove the chain routing, `11` to restart all VPNGate exits, and `12` to export the chain-exit landing-machine node subscription URL.
 7. For auto-selection, choose `10.Auto-select/scheduled refresh (speed+purity)`: it can test and pick the fastest/highest-purity N VPNGate exits (default 5, max 5) to stay online simultaneously, and can install a scheduled refresh (for example every 60 minutes).
-8. There are two exit types: VPS direct exit (normal direct) and VPNGate chain exit (chain tail exit). Choose `12.Switch to VPS direct exit` to stop/remove the chain exit; traffic then goes through the VPS direct exit (existing subscription links and nodes are unaffected).
-9. While the chain exit is active, the landing machine for nodes is the VPNGate node. Choose `13.Export chain-exit landing-machine node subscription URL (separate link)` (or view it under the account management subscription view) to get a standalone chain-exit landing-machine subscription URL — it is separate from the VPS direct subscription link, and its file name carries a `-VGChain` suffix.
+8. Both exit types can coexist without any switching: the VPS direct exit (normal direct) is always active; once the VPNGate chain exit is enabled (menu 1/2), it runs alongside it.
+9. While the chain exit is active, the landing machine for nodes is the VPNGate node. Choose `12.Export chain-exit landing-machine node subscription URL (separate link)` (or view it under the account management subscription view) to get a standalone chain-exit landing-machine subscription URL — it is separate from the VPS direct subscription link, and its file name carries a `-VGChain` suffix.
 
 Notes:
 - VPNGate nodes are public volunteer nodes; stability/speed/privacy are not guaranteed.
 - "Purity" is represented by VPNGate `Score` and shown together with `LogType` (logging policy).
 - Auto-selection performs real exit speed/connectivity tests and ranks candidates by measured speed plus Score (purity) and ping, then keeps the best exits online.
 - When the chain exit is active, related node names are marked with `VG-Chain` / `-VGChain` to distinguish them from non-chained nodes.
-- Once switched to the VPS direct exit, no `-VGChain` chain-exit landing-machine subscription link is generated or shown; to use chained landing, re-enable the chain exit with `1` or `2` and refresh the subscription.
-- The chain-exit landing-machine subscription URL (`-VGChain`) is generated and exported separately from the ordinary VPS direct subscription URL and exists only while the chain exit is active.
+- The chain-exit landing-machine subscription URL (`-VGChain`) is generated and exported separately from the ordinary VPS direct subscription URL and exists only while the chain exit is active; after stopping/removing the chain exit (menu 7), it is no longer generated or shown.
 
 ### Docker Reality
 
