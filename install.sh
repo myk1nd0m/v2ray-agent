@@ -12420,63 +12420,6 @@ vpngateChainActive() {
     [[ -n "$suffix" ]]
 }
 
-# 导出链式出口落地机节点订阅超链接（独立于普通订阅链接的 -VGChain 链接）
-vpngateShowChainSubscription() {
-    vpngateInit || return 1
-    readInstallType >/dev/null 2>&1 || true
-    readInstallProtocolType >/dev/null 2>&1 || true
-    readConfigHostPathUUID >/dev/null 2>&1 || true
-    if ! vpngateChainActive; then
-        echoContent red " ---> 当前未启用 VPNGate 链式出口（出口为 VPS 直连）"
-        echoContent yellow " ---> 请先在菜单 1/2 选择 VPNGate 节点并设置为链式出口"
-        return 1
-    fi
-    local users
-    users=$(collectAccountUsers) || {
-        echoContent red " ---> 读取账号失败"
-        return 1
-    }
-    selectAccountUser "${users}" || return 0
-    readNginxSubscribe
-    local subscribeSalt emailMd5 currentDomain publishDir
-    subscribeSalt=$(cat /etc/v2ray-agent/subscribe_local/subscribeSalt 2>/dev/null) || {
-        echoContent red " ---> 尚未初始化订阅服务或 salt 不存在，请先在账号管理中生成订阅"
-        return 1
-    }
-    emailMd5=$(printf '%s\n' "${accountSelectionKey}${subscribeSalt}" | md5sum | awk '{print $1}')
-    publishDir=/etc/v2ray-agent/subscribe
-    currentDomain=${currentHost}
-    if [[ -n "${subscribePort}" ]]; then
-        if [[ "${subscribeType}" == "http" ]]; then
-            currentDomain="$(getPublicIP):${subscribePort}"
-        else
-            currentDomain="${currentHost}:${subscribePort}"
-        fi
-    elif [[ -n "${currentDefaultPort}" && "${currentDefaultPort}" != "443" ]]; then
-        currentDomain="${currentHost}:${currentDefaultPort}"
-    fi
-    local vgFile="${publishDir}/default/${emailMd5}-VGChain"
-    if [[ ! -s "${vgFile}" ]]; then
-        echoContent yellow " ---> 未找到独立链式出口订阅文件（首次请在账号管理中生成/更新订阅）"
-        echoContent yellow " ---> 普通订阅超链接仍可正常使用"
-        return 1
-    fi
-    local vgURL="${subscribeType}://${currentDomain}/s/default/${emailMd5}-VGChain"
-    echoContent skyBlue "\n===================== 链式落地订阅（VPS 节点 → VPNGate 出口） =====================\n"
-    echoContent brightPurple "用户: ${accountSelectionKey}"
-    echoContent gray "节点链接与普通订阅一致；节点经 VPNGate 链式出口落地；与 VPS 直连订阅链接区分。"
-    echo
-    echoContent gold "订阅链接"
-    echoContent brightGreen "${vgURL}"
-    if [[ "${release}" != "alpine" ]] && command -v qrencode >/dev/null 2>&1; then
-        printf '%s\n' "${vgURL}" | qrencode -s 10 -m 1 -t UTF8
-        echo
-    fi
-    echoContent gold "在线二维码"
-    echoContent brightGreen "https://api.qrserver.com/v1/create-qr-code/?size=400x400&data=${vgURL}"
-    return 0
-}
-
 vpngateRoutingMenu() {
     vpngateInit || return 1
     echoContent skyBlue "\n功能 1/${totalProgress} : VPNGate分流（链式出口）"
@@ -12502,7 +12445,6 @@ vpngateRoutingMenu() {
     echoContent yellow "9.仅浏览/筛选节点（不设置链式）"
     echoContent yellow "10.自动优选/定时刷新(测速+纯净度)"
     echoContent yellow "11.重启全部VPNGate出口(启动OpenVPN/桥接)"
-    echoContent yellow "12.导出链式出口落地机节点订阅超链接（独立链接）"
     read -r -p "请选择:" vgMenuChoice
 
     case "$vgMenuChoice" in
@@ -12617,9 +12559,6 @@ vpngateRoutingMenu() {
                 echoContent red " ---> 未找到桥接端口"
             fi
         fi
-        ;;
-    12)
-        vpngateShowChainSubscription
         ;;
     esac
 }
@@ -15137,26 +15076,30 @@ showUserSubscriptions() {
         echoContent gold "在线二维码\n"
         echoContent brightGreen "https://api.qrserver.com/v1/create-qr-code/?size=400x400&data=${subscriptionURL}"
     done
-    # 链式出口落地机节点订阅超链接（独立于直连订阅链接的 -VGChain 链接）
-    if [[ -s "${publishDir}/default/${emailMd5}-VGChain" ]] && vpngateChainActive; then
-        local vgURL="${subscriptionScheme}://${currentDomain}/s/default/${emailMd5}-VGChain"
-        local index
-        index=$((${#availableFormats[@]} + 1))
-        echo
-        echoContent white "=============================================================="
-        printf '\033[95m%02d\033[0m  ' "${index}"
-        echoContent skyBlue "链式出口专用订阅（落地机 = VPNGate 节点）"
-        echoContent gray "节点链接与普通订阅一致；节点经 VPNGate 链式出口落地，与 VPS 直连订阅链接区分。"
-        echo
-        echoContent gold "订阅链接\n"
-        echoContent brightGreen "${vgURL}"
-        echo
-        if [[ "${release}" != "alpine" ]] && command -v qrencode >/dev/null 2>&1; then
-            printf '%s\n' "${vgURL}" | qrencode -s 10 -m 1 -t UTF8
+    # 链式出口落地机节点订阅超链接（独立于直连订阅链接的 -VGChain 链接，与 VPS 直连订阅并行展示）
+    if vpngateChainActive; then
+        if [[ ! -s "${publishDir}/default/${emailMd5}-VGChain" ]]; then
+            echoContent yellow "  链式出口已启用，但尚未生成链式出口专用订阅链接（首次请先使用 6.生成/更新订阅）。"
+        else
+            local vgURL="${subscriptionScheme}://${currentDomain}/s/default/${emailMd5}-VGChain"
+            local index
+            index=$((${#availableFormats[@]} + 1))
             echo
+            echoContent white "=============================================================="
+            printf '\033[95m%02d\033[0m  ' "${index}"
+            echoContent skyBlue "链式出口专用订阅（落地机 = VPNGate 节点）"
+            echoContent gray "节点链接与普通订阅一致；节点经 VPNGate 链式出口落地，与 VPS 直连订阅链接区分。"
+            echo
+            echoContent gold "订阅链接\n"
+            echoContent brightGreen "${vgURL}"
+            echo
+            if [[ "${release}" != "alpine" ]] && command -v qrencode >/dev/null 2>&1; then
+                printf '%s\n' "${vgURL}" | qrencode -s 10 -m 1 -t UTF8
+                echo
+            fi
+            echoContent gold "在线二维码\n"
+            echoContent brightGreen "https://api.qrserver.com/v1/create-qr-code/?size=400x400&data=${vgURL}"
         fi
-        echoContent gold "在线二维码\n"
-        echoContent brightGreen "https://api.qrserver.com/v1/create-qr-code/?size=400x400&data=${vgURL}"
     fi
     echo
     echoContent gray "复制链接或扫描二维码导入，请妥善保管订阅链接。"
