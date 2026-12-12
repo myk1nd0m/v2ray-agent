@@ -12257,6 +12257,52 @@ vpngateAutoSelectBest() {
         echoContent green " ---> 新上线: ${nodeName} | $(awk -v b="$dl" 'BEGIN{printf "%.2f Mbps", b*8/1000000}') | score=${scoreR} | ping=${pingR}ms"
     done < "$topFile"
 
+    # —— 按实测速度重排最终出口清单 ——
+    # 保留策略只决定桥接是否存活（不断线），不应决定优先级：
+    # 最终清单必须按实测下载速度排序（分数次之、ping 再次之）。
+    # 因此 in-use 的慢节点只是存活保留，排在最后、不再占优先名次；
+    # 比它更快的实测节点（新候选 + 保留的快 incumbent）按速度依次占优先位。
+    if (( ${#finalIds[@]} > 1 )); then
+        local _sortFile
+        _sortFile=$(mktemp)
+        local _si
+        for (( _si=0; _si<${#finalIds[@]}; _si++ )); do
+            printf '%s\t%s\t%s\t%s\n' "${finalDl[$_si]}" "${finalScore[$_si]}" "${finalPing[$_si]}" "$_si" >> "$_sortFile"
+        done
+        sort -t$'\t' -k1,1nr -k2,2nr -k3,3n "$_sortFile" > "${_sortFile}.s"
+        if [[ -s "${_sortFile}.s" ]]; then
+            local -a _rSlots=() _rPorts=() _rNames=() _rIds=() _rDl=() _rLat=() _rScore=() _rPing=() _rIps=() _rCountries=() _rKinds=()
+            while IFS=$'\t' read -r _dl _sc _pn _idx; do
+                [[ -n "$_idx" ]] || continue
+                _rSlots+=("${finalSlots[$_idx]}")
+                _rPorts+=("${finalPorts[$_idx]}")
+                _rNames+=("${finalNames[$_idx]}")
+                _rIds+=("${finalIds[$_idx]}")
+                _rDl+=("${finalDl[$_idx]}")
+                _rLat+=("${finalLat[$_idx]}")
+                _rScore+=("${finalScore[$_idx]}")
+                _rPing+=("${finalPing[$_idx]}")
+                _rIps+=("${finalIps[$_idx]}")
+                _rCountries+=("${finalCountries[$_idx]}")
+                _rKinds+=("${finalKinds[$_idx]}")
+            done < "${_sortFile}.s"
+            if (( ${#_rIds[@]} == ${#finalIds[@]} )); then
+                finalSlots=("${_rSlots[@]}")
+                finalPorts=("${_rPorts[@]}")
+                finalNames=("${_rNames[@]}")
+                finalIds=("${_rIds[@]}")
+                finalDl=("${_rDl[@]}")
+                finalLat=("${_rLat[@]}")
+                finalScore=("${_rScore[@]}")
+                finalPing=("${_rPing[@]}")
+                finalIps=("${_rIps[@]}")
+                finalCountries=("${_rCountries[@]}")
+                finalKinds=("${_rKinds[@]}")
+            fi
+        fi
+        rm -f "$_sortFile" "${_sortFile}.s"
+    fi
+
     # 停掉未使用的槽位（含 temp slot）；备用槽位（6..10）由备用池维护
     local usedSlot
     for slot in 1 2 3 4 5 20; do
@@ -12416,7 +12462,8 @@ vpngateAutoSelectBest() {
             --arg ping "${finalPing[$si]}" \
             --arg ip "${finalIps[$si]}" \
             --arg country "${finalCountries[$si]}" \
-            '. + [{slot:$slot,port:($port|tonumber),name:$name,node_id:$id,download_bps:$dl,latency_s:$lat,score:$score,ping_ms:$ping,ip:$ip,country:$country}]')
+            --arg kind "${finalKinds[$si]}" \
+            '. + [{slot:$slot,port:($port|tonumber),name:$name,node_id:$id,download_bps:$dl,latency_s:$lat,score:$score,ping_ms:$ping,ip:$ip,country:$country,status:$kind}]')
     done
 
     jq -n --arg time "$now" --arg core "$core" --argjson count "${#finalIds[@]}" --argjson slots "$slotsJson" --argjson backups "$backupsJson" \
