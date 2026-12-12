@@ -11485,6 +11485,18 @@ vpngateAutoSelectBest() {
     fi
     echo $$ > "$lockFile"
 
+    # 清理旧版失败运行遗留的 selected_candidate 记录（未真正部署，允许重新参与优选）
+    if [[ -f "$vgUsedFile" ]]; then
+        local tmpUsed
+        tmpUsed=$(mktemp)
+        if awk -F'\t' '$8 != "selected_candidate" {print}' "$vgUsedFile" > "$tmpUsed" 2>/dev/null; then
+            mv "$tmpUsed" "$vgUsedFile"
+            chmod 600 "$vgUsedFile" 2>/dev/null || true
+        else
+            rm -f "$tmpUsed"
+        fi
+    fi
+
     echoContent skyBlue "\n ---> VPNGate自动优选：目标 ${count} 个出口（国家=${country:-全部} 最小带宽=${minSpeed}Mbps 最大Ping=${maxPing}ms 最小分数=${minScore}）"
     echoContent yellow " ---> 规则：跳过已优选/已记录节点；新候选与当前在线节点实测对比，保留更优节点"
 
@@ -11598,8 +11610,9 @@ vpngateAutoSelectBest() {
                 echoContent yellow " ---> 当前在线节点不可用(隧道/桥接不在): ${sName}"
             fi
 
+            # 空字段会被 IFS=$'\t' 的 read 合并丢失，缺失值占位写 "-"（防字段错位）
             printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-                "$sDl" "$sScore" "$sPing" "$sLat" "$sIp" "$sCountry" "$sName" "$sNodeId" "$sPort" "$sSlot" "$live" >> "$incumbentsFile"
+                "$sDl" "$sScore" "$sPing" "$sLat" "${sIp:--}" "${sCountry:--}" "${sName:--}" "${sNodeId:--}" "$sPort" "$sSlot" "$live" >> "$incumbentsFile"
         done
     fi
 
@@ -11663,10 +11676,19 @@ vpngateAutoSelectBest() {
         if ! vpngateDecodeRowToFile "$row" "$vgOvpn"; then
             continue
         fi
-        vpngatePatchOvpn || continue
+        if ! vpngatePatchOvpn; then
+            echoContent yellow " ---> 跳过(配置修补失败): ${ipR}"
+            continue
+        fi
         vpngateInstallOpenVPN || { rm -f "$filtered" "$measuredFile" "$incumbentsFile" "$lockFile"; return 1; }
-        vpngateWriteBridgeConfig "$port" "$binType" || continue
-        vpngateInstallServices "$port" "$binType" || continue
+        if ! vpngateWriteBridgeConfig "$port" "$binType"; then
+            echoContent yellow " ---> 跳过(桥接配置失败): ${ipR}"
+            continue
+        fi
+        if ! vpngateInstallServices "$port" "$binType"; then
+            echoContent yellow " ---> 跳过(服务安装失败): ${ipR}"
+            continue
+        fi
 
         vpngateStopBridge
         sleep 1
@@ -11687,8 +11709,14 @@ vpngateAutoSelectBest() {
                 done
                 port="$newPort"
                 printf '%s\n' "$port" > "$vgBridgePortFile"
-                vpngateWriteBridgeConfig "$port" "$binType" || continue 2
-                vpngateInstallServices "$port" "$binType" || continue 2
+                if ! vpngateWriteBridgeConfig "$port" "$binType"; then
+                    echoContent yellow " ---> 跳过(桥接配置失败/重试): ${ipR}"
+                    continue 2
+                fi
+                if ! vpngateInstallServices "$port" "$binType"; then
+                    echoContent yellow " ---> 跳过(服务安装失败/重试): ${ipR}"
+                    continue 2
+                fi
             fi
             if vpngateStartBridge; then
                 sleep 2
@@ -11702,6 +11730,7 @@ vpngateAutoSelectBest() {
             sleep 1
         done
         if [[ "$startOk" != "true" ]]; then
+            echoContent yellow " ---> 跳过(隧道/桥接启动失败): ${ipR}"
             vpngateStopBridge
             continue
         fi
@@ -11724,7 +11753,7 @@ vpngateAutoSelectBest() {
         local rowB64
         rowB64=$(printf '%s' "$row" | base64 | tr -d '\n')
         printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$dl" "$scoreR" "$pingR" "$latency" "$ipR" "$countryR" "$rowB64" "$dlMbps" "$(vpngatePrettyName "$row")" >> "$measuredFile"
-        vpngateMarkUsedNode "$ipR" "$countryR" "$scoreR" "$dl" "$latency" "$(vpngatePrettyName "$row")" "selected_candidate"
+        # 不在测速阶段标记 used：只有真正部署/保留后才标记，避免失败运行把可用水久跳过
         successCount=$((successCount+1))
     done < "$filtered"
 
@@ -11740,13 +11769,15 @@ vpngateAutoSelectBest() {
     # 构建合并池：当前在线(可用) + 新测速候选
     local combinedFile
     combinedFile=$(mktemp)
+    # 注意：IFS=$'\t' 中 tab 属于空白字符，read 会把连续的空字段合并丢失。
+    # 占位字段必须写 "-"，不能写空字符串，否则 rowb(base64) 错位为空 -> 部署被静默跳过。
 
     if [[ -s "$incumbentsFile" ]]; then
         while IFS=$'\t' read -r dl scoreR pingR lat ipR countryR name nodeId port slot live; do
             [[ -n "$slot" ]] || continue
             if [[ "$live" == "true" ]]; then
                 printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-                    "$dl" "$scoreR" "$pingR" "$lat" "$ipR" "$countryR" "$name" "incumbent" "$nodeId" "$port" "$slot" "" >> "$combinedFile"
+                    "$dl" "$scoreR" "$pingR" "$lat" "$ipR" "$countryR" "$name" "incumbent" "$nodeId" "$port" "$slot" "-" >> "$combinedFile"
             fi
         done < "$incumbentsFile"
     fi
@@ -11755,7 +11786,7 @@ vpngateAutoSelectBest() {
         while IFS=$'\t' read -r dl scoreR pingR lat ipR countryR rowb dlMbps name; do
             [[ -n "$ipR" ]] || continue
             printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-                "$dl" "$scoreR" "$pingR" "$lat" "$ipR" "$countryR" "$name" "new" "" "" "" "$rowb" >> "$combinedFile"
+                "$dl" "$scoreR" "$pingR" "$lat" "$ipR" "$countryR" "$name" "new" "-" "-" "-" "$rowb" >> "$combinedFile"
         done < "$measuredFile"
     fi
 
@@ -11836,7 +11867,10 @@ vpngateAutoSelectBest() {
 
         local rowDecoded
         rowDecoded=$(printf '%s' "$rowb" | base64 -d 2>/dev/null)
-        [[ -n "$rowDecoded" ]] || continue
+        if [[ -z "$rowDecoded" ]]; then
+            echoContent yellow " ---> 部署失败(节点数据为空/解码失败): ${ipR}"
+            continue
+        fi
 
         vpngateUseSlot "$slotN"
         local dPort
@@ -11846,9 +11880,18 @@ vpngateAutoSelectBest() {
             echoContent yellow " ---> 部署失败(解码): ${ipR}"
             continue
         fi
-        vpngatePatchOvpn || continue
-        vpngateWriteBridgeConfig "$dPort" "$binType" || continue
-        vpngateInstallServices "$dPort" "$binType" || continue
+        if ! vpngatePatchOvpn; then
+            echoContent yellow " ---> 部署失败(配置修补): ${ipR}"
+            continue
+        fi
+        if ! vpngateWriteBridgeConfig "$dPort" "$binType"; then
+            echoContent yellow " ---> 部署失败(桥接配置): ${ipR}"
+            continue
+        fi
+        if ! vpngateInstallServices "$dPort" "$binType"; then
+            echoContent yellow " ---> 部署失败(服务安装): ${ipR}"
+            continue
+        fi
         vpngateStopBridge
         sleep 1
         local startOk=false
@@ -11868,8 +11911,14 @@ vpngateAutoSelectBest() {
                 done
                 dPort="$newPort"
                 printf '%s\n' "$dPort" > "$vgBridgePortFile"
-                vpngateWriteBridgeConfig "$dPort" "$binType" || continue 2
-                vpngateInstallServices "$dPort" "$binType" || continue 2
+                if ! vpngateWriteBridgeConfig "$dPort" "$binType"; then
+                    echoContent yellow " ---> 部署失败(桥接配置/重试): ${ipR}"
+                    continue 2
+                fi
+                if ! vpngateInstallServices "$dPort" "$binType"; then
+                    echoContent yellow " ---> 部署失败(服务安装/重试): ${ipR}"
+                    continue 2
+                fi
             fi
             if vpngateStartBridge; then
                 sleep 2
