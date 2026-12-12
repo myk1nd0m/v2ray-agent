@@ -9424,17 +9424,23 @@ vpngatePaths() {
     vgMeta="$vgRoot/servers.meta"
     vgSelected="$vgRoot/selected.csvrow"
     vgCandidates="$vgRoot/candidates.csvrow"
+    vgState="$vgRoot/state.json"
+    vgSubs="$vgRoot/subscriptions"
+    vgNodesDir="$vgRoot/nodes"
+    vgUsedFile="$vgRoot/used_nodes.tsv"
+
+    # 槽位模式下不要覆盖当前槽位路径（避免 start/stop/check/记录函数串槽）
+    if [[ -n "${vgSlotId:-}" ]]; then
+        return 0
+    fi
+
     vgOvpn="$vgRoot/vpngate.ovpn"
     vgAuth="$vgRoot/auth.txt"
     vgLog="$vgRoot/openvpn.log"
     vgBridgeConfig="$vgRoot/bridge.json"
     vgBridgeLog="$vgRoot/bridge.log"
-    vgState="$vgRoot/state.json"
-    vgSubs="$vgRoot/subscriptions"
     vgTun="tunvpngate"
     vgBridgePortFile="$vgRoot/bridge.port"
-    vgNodesDir="$vgRoot/nodes"
-    vgUsedFile="$vgRoot/used_nodes.tsv"
 }
 
 vpngateSlotPaths() {
@@ -9886,12 +9892,31 @@ vpngateDecodeSelected() {
 }
 
 vpngatePatchOvpn() {
-    vpngatePaths
+    [[ -n "${vgSlotId:-}" ]] || vpngatePaths
     [[ -s "$vgOvpn" ]] || return 1
     local tmp
     tmp=$(mktemp)
-    awk '
-    BEGIN{print "auth-user-pass /etc/v2ray-agent/vpngate/auth.txt"; print "dev tunvpngate"; print "dev-type tun"; print "route-nopull"; print "pull-filter ignore \"redirect-gateway\""; print "pull-filter ignore \"dhcp-option DNS\""; print "pull-filter ignore \"dhcp-option DOMAIN\""; print "connect-retry 5 10"; print "connect-timeout 15"; print "resolv-retry infinite"; print "nobind"; print "persist-key"; print "persist-tun"; print "auth-nocache"; print "verb 3"}
+    local tunName="${vgTun:-tunvpngate}"
+    local authPath="${vgAuth:-/etc/v2ray-agent/vpngate/auth.txt}"
+    local logPath="${vgLog:-/etc/v2ray-agent/vpngate/openvpn.log}"
+    awk -v auth="$authPath" -v tun="$tunName" -v logp="$logPath" '
+    BEGIN{
+        print "auth-user-pass " auth
+        print "dev " tun
+        print "dev-type tun"
+        print "route-nopull"
+        print "pull-filter ignore \"redirect-gateway\""
+        print "pull-filter ignore \"dhcp-option DNS\""
+        print "pull-filter ignore \"dhcp-option DOMAIN\""
+        print "connect-retry 5 10"
+        print "connect-timeout 15"
+        print "resolv-retry infinite"
+        print "nobind"
+        print "persist-key"
+        print "persist-tun"
+        print "auth-nocache"
+        print "verb 3"
+    }
     /^auth-user-pass/{next}
     /^auth-nocache/{next}
     /^dev[[:space:]]/{next}
@@ -9911,7 +9936,7 @@ vpngatePatchOvpn() {
     if ! grep -q '^data-ciphers-fallback' "$tmp"; then
         printf '%s\n' 'data-ciphers-fallback AES-128-CBC' >>"$tmp"
     fi
-    printf '%s\n' "log /etc/v2ray-agent/vpngate/openvpn.log" >>"$tmp"
+    printf '%s\n' "log ${logPath}" >>"$tmp"
     mv "$tmp" "$vgOvpn"
     chmod 600 "$vgOvpn"
     printf '%s\n%s\n' "vpn" "vpn" > "$vgAuth"
