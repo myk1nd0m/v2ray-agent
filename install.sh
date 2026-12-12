@@ -10194,10 +10194,16 @@ vpngateStopBridge() {
     else
         systemctl stop "${svcBridge}.service" >/dev/null 2>&1 || true
         systemctl stop "${svcOvpn}.service" >/dev/null 2>&1 || true
+        systemctl reset-failed "${svcBridge}.service" >/dev/null 2>&1 || true
+        systemctl reset-failed "${svcOvpn}.service" >/dev/null 2>&1 || true
     fi
     # 清理残留进程
     pkill -f "openvpn --config ${vgOvpn}" >/dev/null 2>&1 || true
     pkill -f "${vgBridgeConfig}" >/dev/null 2>&1 || true
+    sleep 1
+    # 若仍残留，强杀
+    pkill -9 -f "openvpn --config ${vgOvpn}" >/dev/null 2>&1 || true
+    pkill -9 -f "${vgBridgeConfig}" >/dev/null 2>&1 || true
 }
 
 vpngateStartBridge() {
@@ -10248,6 +10254,8 @@ vpngateStartBridge() {
             echoContent yellow " ---> 最近日志："
             tail -n 30 "${vgBridgeLog}" 2>/dev/null || true
             systemctl status "${svcBridge}.service" --no-pager -l 2>/dev/null | tail -n 20 || true
+            systemctl stop "${svcBridge}.service" >/dev/null 2>&1 || true
+            systemctl reset-failed "${svcBridge}.service" >/dev/null 2>&1 || true
             return 2
         fi
     fi
@@ -11182,9 +11190,9 @@ vpngateAutoSelectBest() {
     }' > "${filtered}.tmp"
 
     case "$sortBy" in
-    speed) sort -t'|' -k5,5nr -k3,3nr "${filtered}.tmp" | head -n "$limit" > "$filtered" ;;
-    ping)  sort -t'|' -k4,4n -k3,3nr "${filtered}.tmp" | head -n "$limit" > "$filtered" ;;
-    score|*) sort -t'|' -k3,3nr -k5,5nr "${filtered}.tmp" | head -n "$limit" > "$filtered" ;;
+    speed) sort -t'|' -k5,5nr -k3,3nr "${filtered}.tmp" > "$filtered" ;;
+    ping)  sort -t'|' -k4,4n -k3,3nr "${filtered}.tmp" > "$filtered" ;;
+    score|*) sort -t'|' -k3,3nr -k5,5nr "${filtered}.tmp" > "$filtered" ;;
     esac
     rm -f "${filtered}.tmp"
 
@@ -11196,11 +11204,8 @@ vpngateAutoSelectBest() {
         return 1
     fi
 
-    local testLimit=$((count * 3))
-    (( testLimit < 10 )) && testLimit=10
-    (( testLimit > totalFiltered )) && testLimit=$totalFiltered
-    (( testLimit > 20 )) && testLimit=20
-    echoContent green " ---> 候选节点 ${totalFiltered} 个，将测速前 ${testLimit} 个并选出最快/纯净度最高的 ${count} 个..."
+    local testLimit=$totalFiltered
+    echoContent green " ---> 候选节点 ${totalFiltered} 个，将按顺序测速并选出最快/纯净度最高的 ${count} 个（直到满足 ${count} 个可用或候选耗尽）..."
 
     # 确定 core/tags/users
     local core=""
@@ -11246,11 +11251,12 @@ vpngateAutoSelectBest() {
 
     local measuredFile
     measuredFile=$(mktemp)
-    local idx=0 tested=0
+    local idx=0 tested=0 successCount=0
     local row
 
     while IFS= read -r row || [[ -n "$row" ]]; do
         [[ -n "$row" ]] || continue
+        (( successCount >= count )) && break
         (( tested >= testLimit )) && break
         idx=$((idx+1))
         tested=$((tested+1))
@@ -11263,17 +11269,26 @@ vpngateAutoSelectBest() {
         scoreR=$(vpngateSelectRowField "$row" 3)
         logTypeR=$(vpngateSelectRowField "$row" 12)
 
-        echoContent skyBlue " ---> [测速 ${tested}/${testLimit}] ${countryR} ${ipR} ping=${pingR}ms bw=$(vpngateSpeedMbps "$speedR")Mbps score=${scoreR} log=${logTypeR}"
+        echoContent skyBlue " ---> [测速 ${tested}/${testLimit} | 已可用 ${successCount}/${count}] ${countryR} ${ipR} ping=${pingR}ms bw=$(vpngateSpeedMbps "$speedR")Mbps score=${scoreR} log=${logTypeR}"
 
         if ! vpngateProbeCandidate "$row"; then
             echoContent yellow " ---> 跳过(连通性失败): ${ipR}"
             continue
         fi
 
-        # 用 slot 1 做临时测速
+        # 用 slot 1 做临时测速（每次轮换端口，避免端口占用/TIME_WAIT 冲突）
         vpngateUseSlot 1
-        local port
-        port=$(vpngatePickBridgePort 31289)
+        local port basePort
+        basePort=$((31289 + ((tested - 1) % 10)))
+        port="$basePort"
+        local _pTry
+        for _pTry in $(seq "$basePort" $((basePort + 15))); do
+            if ! ss -ltn 2>/dev/null | awk '{print $4}' | grep -q ":${_pTry}$"; then
+                port="$_pTry"
+                break
+            fi
+        done
+        printf '%s\n' "$port" > "$vgBridgePortFile"
 
         if ! vpngateDecodeRowToFile "$row" "$vgOvpn"; then
             continue
@@ -11284,13 +11299,39 @@ vpngateAutoSelectBest() {
         vpngateInstallServices "$port" "$binType" || continue
 
         vpngateStopBridge
-        if ! vpngateStartBridge; then
+        sleep 1
+        local startOk=false
+        local tryN
+        for tryN in 1 2; do
+            if (( tryN > 1 )); then
+                echoContent yellow " ---> 端口/启动冲突，换端口重试(${tryN}/2)..."
+                vpngateStopBridge
+                sleep 1
+                local newPort=$((port + tryN - 1))
+                local _np
+                for _np in $(seq "$newPort" $((newPort + 15))); do
+                    if ! ss -ltn 2>/dev/null | awk '{print $4}' | grep -q ":${_np}$"; then
+                        newPort="$_np"
+                        break
+                    fi
+                done
+                port="$newPort"
+                printf '%s\n' "$port" > "$vgBridgePortFile"
+                vpngateWriteBridgeConfig "$port" "$binType" || continue 2
+                vpngateInstallServices "$port" "$binType" || continue 2
+            fi
+            if vpngateStartBridge; then
+                sleep 2
+                if vpngateCheckBridge "$port"; then
+                    startOk=true
+                    break
+                fi
+                echoContent yellow " ---> 桥接检查失败，准备重试: ${ipR}"
+            fi
             vpngateStopBridge
-            continue
-        fi
-        sleep 2
-        if ! vpngateCheckBridge "$port"; then
-            echoContent yellow " ---> 跳过(桥接失败): ${ipR}"
+            sleep 1
+        done
+        if [[ "$startOk" != "true" ]]; then
             vpngateStopBridge
             continue
         fi
@@ -11308,11 +11349,12 @@ vpngateAutoSelectBest() {
 
         local dlMbps
         dlMbps=$(awk -v b="$dl" 'BEGIN{printf "%.2f", b*8/1000000}')
-        echoContent green " ---> 可用: ${ipR} 实测=${dlMbps}Mbps 延迟=${latency}s score=${scoreR}"
+        echoContent green " ---> 可用: ${ipR} 实测=${dlMbps}Mbps 延迟=${latency}s score=${scoreR} (${successCount+1}/${count})"
 
         local rowB64
         rowB64=$(printf '%s' "$row" | base64 | tr -d '\n')
         printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$dl" "$scoreR" "$pingR" "$latency" "$ipR" "$countryR" "$rowB64" "$dlMbps" >> "$measuredFile"
+        successCount=$((successCount+1))
     done < "$filtered"
 
     rm -f "$filtered"
@@ -11321,8 +11363,13 @@ vpngateAutoSelectBest() {
     measuredCount=$(wc -l < "$measuredFile" | tr -d ' ')
     if (( measuredCount == 0 )); then
         echoContent red " ---> 没有可用的VPNGate节点"
+        vpngateUseSlot 1
+        vpngateStopBridge >/dev/null 2>&1 || true
         rm -f "$measuredFile" "$lockFile"
         return 1
+    fi
+    if (( measuredCount < count )); then
+        echoContent yellow " ---> 仅找到 ${measuredCount} 个可用节点（目标 ${count} 个），将部署已找到的可用节点"
     fi
 
     # 排序：实测下载速度降序，其次分数降序，其次ping升序
@@ -11353,14 +11400,40 @@ vpngateAutoSelectBest() {
         vpngateWriteBridgeConfig "$port" "$binType" || continue
         vpngateInstallServices "$port" "$binType" || continue
         vpngateStopBridge
-        if ! vpngateStartBridge; then
-            echoContent yellow " ---> 部署失败(启动): ${ipR}"
+        sleep 1
+        local startOk=false
+        local tryN
+        for tryN in 1 2; do
+            if (( tryN > 1 )); then
+                echoContent yellow " ---> 端口/启动冲突，换端口重试(${tryN}/2)..."
+                vpngateStopBridge
+                sleep 1
+                local newPort=$((port + tryN - 1))
+                local _np
+                for _np in $(seq "$newPort" $((newPort + 15))); do
+                    if ! ss -ltn 2>/dev/null | awk '{print $4}' | grep -q ":${_np}$"; then
+                        newPort="$_np"
+                        break
+                    fi
+                done
+                port="$newPort"
+                printf '%s\n' "$port" > "$vgBridgePortFile"
+                vpngateWriteBridgeConfig "$port" "$binType" || continue 2
+                vpngateInstallServices "$port" "$binType" || continue 2
+            fi
+            if vpngateStartBridge; then
+                sleep 2
+                if vpngateCheckBridge "$port"; then
+                    startOk=true
+                    break
+                fi
+                echoContent yellow " ---> 桥接检查失败，准备重试: ${ipR}"
+            fi
             vpngateStopBridge
-            continue
-        fi
-        sleep 2
-        if ! vpngateCheckBridge "$port"; then
-            echoContent yellow " ---> 部署失败(桥接检测): ${ipR}"
+            sleep 1
+        done
+        if [[ "$startOk" != "true" ]]; then
+            echoContent yellow " ---> 部署失败(启动/桥接): ${ipR}"
             vpngateStopBridge
             continue
         fi
