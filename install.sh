@@ -10286,47 +10286,75 @@ vpngateStopBridge() {
     pkill -9 -f "${vgBridgeConfig}" >/dev/null 2>&1 || true
 }
 
+# 等待tun接口出现：最多 timeout 秒，0.5s 轮询；返回 0=出现 1=超时
+vpngateWaitTun() {
+    local timeout=${1:-25}
+    local n
+    for n in $(seq 1 $((timeout * 2))); do
+        if ip link show "${vgTun}" >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 0.5
+    done
+    return 1
+}
+
+# 等待 bridge 进程/端口就绪：最多 timeout 秒；返回 0=就绪 1=超时
+vpngateWaitBridge() {
+    local timeout=${1:-6}
+    local port
+    port=$(cat "${vgBridgePortFile}" 2>/dev/null | tr -cd '0-9')
+    local n
+    for n in $(seq 1 $((timeout * 2))); do
+        if [[ -n "$port" ]] && ss -ltn 2>/dev/null | awk '{print $4}' | grep -q ":${port}$"; then
+            return 0
+        fi
+        if [[ "${release}" != "alpine" ]] && systemctl is-active --quiet "${vgServiceBridge:-vpngate-bridge}.service" >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 0.5
+    done
+    return 1
+}
+
 vpngateStartBridge() {
     vpngatePaths
     local svcOvpn="${vgServiceOpenVPN:-vpngate-openvpn}"
     local svcBridge="${vgServiceBridge:-vpngate-bridge}"
     if [[ "${release}" == "alpine" ]]; then
-        rc-service "${svcOvpn}" restart >/dev/null 2>&1 || rc-service "${svcOvpn}" start >/dev/null 2>&1 || return 1
-        # 等待tun
-        local i
-        for i in $(seq 1 25); do
-            if ip link show "${vgTun}" >/dev/null 2>&1; then
-                break
-            fi
-            sleep 1
-        done
+        # 快速路径：tun 已在运行时，OpenVPN 正在为当前配置服务，直接重启桥接即可
         if ! ip link show "${vgTun}" >/dev/null 2>&1; then
-            echoContent red " ---> OpenVPN 已启动但 ${vgTun} 未出现，请检查 ${vgLog}"
-            return 1
+            rc-service "${svcOvpn}" restart >/dev/null 2>&1 || rc-service "${svcOvpn}" start >/dev/null 2>&1 || return 1
+            if ! vpngateWaitTun 25; then
+                echoContent red " ---> OpenVPN 已启动但 ${vgTun} 未出现，请检查 ${vgLog}"
+                return 1
+            fi
         fi
         rc-service "${svcBridge}" restart >/dev/null 2>&1 || rc-service "${svcBridge}" start >/dev/null 2>&1 || return 2
+        if ! vpngateWaitBridge 6; then
+            if ! ip link show "${vgTun}" >/dev/null 2>&1; then
+                echoContent red " ---> OpenVPN 已启动但 ${vgTun} 未出现，请检查 ${vgLog}"
+                return 1
+            fi
+            echoContent red " ---> SOCKS桥接未就绪，请检查 ${vgBridgeLog}"
+            return 2
+        fi
     else
         systemctl daemon-reload >/dev/null 2>&1 || true
-        systemctl restart "${svcOvpn}.service" >/dev/null 2>&1 || return 1
-        local i
-        for i in $(seq 1 25); do
-            if ip link show "${vgTun}" >/dev/null 2>&1; then
-                break
-            fi
-            sleep 1
-        done
+        # 快速路径：tun 已在运行时，不重启 OpenVPN（避免每次换端口都等 25 秒）
         if ! ip link show "${vgTun}" >/dev/null 2>&1; then
-            echoContent red " ---> OpenVPN 已启动但 ${vgTun} 未出现，请检查 ${vgLog}"
-            echoContent yellow " ---> 最近日志："
-            tail -n 20 "${vgLog}" 2>/dev/null || true
-            return 1
+            systemctl restart "${svcOvpn}.service" >/dev/null 2>&1 || return 1
+            if ! vpngateWaitTun 25; then
+                echoContent red " ---> OpenVPN 已启动但 ${vgTun} 未出现，请检查 ${vgLog}"
+                echoContent yellow " ---> 最近日志："
+                tail -n 20 "${vgLog}" 2>/dev/null || true
+                return 1
+            fi
         fi
         systemctl stop "${svcBridge}.service" >/dev/null 2>&1 || true
         systemctl reset-failed "${svcBridge}.service" >/dev/null 2>&1 || true
-        sleep 1
         systemctl start "${svcBridge}.service" >/dev/null 2>&1 || true
-        sleep 2
-        if ! systemctl is-active --quiet "${svcBridge}.service" >/dev/null 2>&1; then
+        if ! vpngateWaitBridge 8; then
             # 再给一次机会：检查端口是否实际已监听
             local _vgPort
             _vgPort=$(cat "${vgBridgePortFile}" 2>/dev/null | tr -cd '0-9')
@@ -11013,7 +11041,7 @@ vpngateSetupChain() {
                 vpngateInstallServices "$port" "$binType" || { startOk=false; break; }
             fi
             if vpngateStartBridge; then
-                sleep 2
+                sleep 0.5
                 if vpngateCheckBridge "$port"; then
                     startOk=true
                     break
@@ -11779,7 +11807,7 @@ vpngateAutoSelectBest() {
                 fi
             fi
             if vpngateStartBridge; then
-                sleep 2
+                sleep 0.5
                 if vpngateCheckBridge "$port"; then
                     startOk=true
                     break
@@ -11888,11 +11916,28 @@ vpngateAutoSelectBest() {
         fi
     done < "$topFile"
 
-    # 停掉不保留的 incumbent slots
+    # 停掉不保留的 incumbent slots（正在使用中的节点不淘汰，避免断线）
     if [[ -s "$incumbentsFile" ]]; then
         while IFS=$'\t' read -r dl scoreR pingR lat ipR countryR name nodeId port slot live; do
             [[ -n "$slot" ]] || continue
             if [[ "$keepSlots" != *" ${slot} "* ]]; then
+                if [[ -n "$port" ]] && vpngateOutboundInUse "$port"; then
+                    echoContent green " ---> 保留当前在线节点(使用中): ${name} | $(awk -v b="$dl" 'BEGIN{printf "%.2f Mbps", b*8/1000000}') | score=${scoreR}"
+                    keepSlots="${keepSlots} ${slot} "
+                    finalSlots+=("$slot")
+                    finalPorts+=("$port")
+                    finalNames+=("$name")
+                    finalIds+=("$nodeId")
+                    finalDl+=("$dl")
+                    finalLat+=("$lat")
+                    finalScore+=("$scoreR")
+                    finalPing+=("$pingR")
+                    finalIps+=("$ipR")
+                    finalCountries+=("$countryR")
+                    finalKinds+=("incumbent_in_use")
+                    vpngateMarkUsedNode "$ipR" "$countryR" "$scoreR" "$dl" "$lat" "$name" "kept_in_use"
+                    continue
+                fi
                 echoContent yellow " ---> 淘汰当前在线节点: ${name}"
                 vpngateUseSlot "$slot"
                 vpngateStopBridge
@@ -11981,7 +12026,7 @@ vpngateAutoSelectBest() {
                 fi
             fi
             if vpngateStartBridge; then
-                sleep 2
+                sleep 0.5
                 if vpngateCheckBridge "$dPort"; then
                     startOk=true
                     break
@@ -12053,69 +12098,53 @@ vpngateAutoSelectBest() {
         fi
     done
 
-    # 清理旧的自动分配路由
+    # 批量写入分流（单次事务、单次核心重启）；未变化的出口只引用不写入
     socks5OutboundPaths
     local _routingFail=0
-    if [[ -f "$s5State/routes.json" ]]; then
-        local oldRouteIds
-        oldRouteIds=$(jq -r '.routes[] | select(.id|startswith("route-vg-")) | .id' "$s5State/routes.json" 2>/dev/null)
-        if [[ -n "$oldRouteIds" ]]; then
-            while IFS= read -r rid; do
-                [[ -n "$rid" ]] || continue
-                socks5OutboundTransaction socks5OutboundDelete route "$rid" >/dev/null 2>&1 || _routingFail=$((_routingFail+1))
-            done <<<"$oldRouteIds"
-        fi
-    fi
-
-    # 注册/更新节点
-    local iNode
-    for ((iNode=0; iNode<${#finalIds[@]}; iNode++)); do
-        local node
-        node=$(jq -n --arg id "${finalIds[$iNode]}" --arg name "${finalNames[$iNode]}" --arg server "127.0.0.1" \
-            --arg core "$core" --argjson port "${finalPorts[$iNode]}" \
+    local _nodesFile _routesFile
+    _nodesFile=$(mktemp)
+    _routesFile=$(mktemp)
+    local _iN
+    for (( _iN=0; _iN<${#finalIds[@]}; _iN++ )); do
+        jq -cn --arg id "${finalIds[$_iN]}" --arg name "${finalNames[$_iN]}" --arg server "127.0.0.1" \
+            --arg core "$core" --argjson port "${finalPorts[$_iN]}" \
             --argjson tags "$tags" --argjson users "$users" \
-            '{id:$id,name:$name,server:$server,server_port:$port,version:"5",username:"",password:"",inbound_tags:$tags,inbound_core:$core,enabled:true}+$users')
-        socks5OutboundTransaction socks5OutboundEditNode "$node" "false" "null" || _routingFail=$((_routingFail+1))
+            '{id:$id,name:$name,server:$server,server_port:$port,version:"5",username:"",password:"",inbound_tags:$tags,inbound_core:$core,enabled:true}+$users' >> "$_nodesFile"
     done
-
-    # 按入站自动分配
-    local tagCount
-    tagCount=$(echo "$tags" | jq 'length' 2>/dev/null || echo 0)
-    if (( tagCount > 0 )); then
-        local iTag
-        for ((iTag=0; iTag<tagCount; iTag++)); do
-            local oneTag oneTags oneNodeId oneRouteId oneRoute filteredUsers
-            oneTag=$(echo "$tags" | jq -r ".[$iTag]")
-            oneTags=$(jq -n --arg t "$oneTag" '[$t]')
-            oneNodeId="${finalIds[$((iTag % ${#finalIds[@]}))]}"
-            oneRouteId="route-vg-auto-$(date +%s)-$iTag"
-            filteredUsers=$(echo "$users" | jq -c --arg tag "$oneTag" 'if .user_mode=="selected" then .user_refs=[.user_refs[]|select(.inbound_tag==$tag)] | if (.user_refs|length)==0 then {user_mode:"all",user_refs:[]} else . end else . end')
-            oneRoute=$(jq -n --arg id "$oneRouteId" --arg core "$core" --arg node "$oneNodeId" \
-                --argjson tags "$oneTags" --argjson users "$filteredUsers" \
+    local _tagCount
+    _tagCount=$(echo "$tags" | jq 'length' 2>/dev/null || echo 0)
+    local _defaultNode=""
+    if (( _tagCount > 0 )); then
+        local _iTag
+        for ((_iTag=0; _iTag<_tagCount; _iTag++)); do
+            local _oneTag _oneTags _oneNodeId _oneRouteId _oneRoute _filteredUsers
+            _oneTag=$(echo "$tags" | jq -r ".[$_iTag]")
+            _oneTags=$(jq -n --arg t "$_oneTag" '[$t]')
+            _oneNodeId="${finalIds[$((_iTag % ${#finalIds[@]}))]}"
+            _oneRouteId="route-vg-auto-$(date +%s)-$_iTag"
+            _filteredUsers=$(echo "$users" | jq -c --arg tag "$_oneTag" 'if .user_mode=="selected" then .user_refs=[.user_refs[]|select(.inbound_tag==$tag)] | if (.user_refs|length)==0 then {user_mode:"all",user_refs:[]} else . end else . end')
+            _oneRoute=$(jq -cn --arg id "$_oneRouteId" --arg core "$core" --arg node "$_oneNodeId" \
+                --argjson tags "$_oneTags" --argjson users "$_filteredUsers" \
                 '{id:$id,core:$core,scope:"all",inbound_tags:$tags,outbound_node:$node,priority:100,enabled:true,domains:[],rule_sets:[],ip_cidrs:[]}+$users')
-            socks5OutboundTransaction socks5OutboundSaveRoute "$oneRoute" "false" || _routingFail=$((_routingFail+1))
+            printf '%s\n' "$_oneRoute" >> "$_routesFile"
         done
     else
-        socks5OutboundTransaction socks5OutboundSetDefault "$core" "${finalIds[0]}" || _routingFail=$((_routingFail+1))
+        _defaultNode="${finalIds[0]:-}"
     fi
-
-    # 清理不在本次结果中的旧VPNGate节点
-    if [[ -f "$s5State/outbounds.json" ]]; then
-        local oldIds
-        oldIds=$(jq -r '.nodes[] | select((.id|startswith("vpngate_")) or (.id|startswith("vpngate-"))) | .id' "$s5State/outbounds.json" 2>/dev/null)
-        if [[ -n "$oldIds" ]]; then
-            while IFS= read -r oid; do
-                [[ -n "$oid" ]] || continue
-                local keep=false
-                local kid
-                for kid in "${finalIds[@]}"; do
-                    if [[ "$oid" == "$kid" ]]; then keep=true; break; fi
-                done
-                if [[ "$keep" == "false" ]]; then
-                    socks5OutboundTransaction socks5OutboundDelete node "$oid" >/dev/null 2>&1 || _routingFail=$((_routingFail+1))
-                fi
-            done <<<"$oldIds"
-        fi
+    local _nodesJson _routesJson _topologyChanged=true
+    _nodesJson=$(jq -cs '.' "$_nodesFile")
+    _routesJson=$(jq -cs '.' "$_routesFile")
+    rm -f "$_nodesFile" "$_routesFile"
+    if [[ -s "$vgState" ]]; then
+        local _prev _cur _iM
+        _prev=$(jq -r '.slots // [] | .[] | "\(.node_id):\(.port)"' "$vgState" 2>/dev/null | sort | tr '\n' ' ')
+        _cur=$(for ((_iM=0; _iM<${#finalIds[@]}; _iM++)); do echo "${finalIds[$_iM]}:${finalPorts[$_iM]}"; done | sort | tr '\n' ' ')
+        [[ "$_prev" != "$_cur" ]] && _topologyChanged=true
+    fi
+    if [[ "$_topologyChanged" == true ]]; then
+        vpngateRoutingFinalize "$core" "$_nodesJson" "$_routesJson" "$_defaultNode" || _routingFail=$((_routingFail+1))
+    else
+        echoContent green " ---> 出口拓扑未变化（${#finalIds[@]} 个节点），跳过分流重写与核心重启"
     fi
 
     # 保存状态
@@ -12245,7 +12274,7 @@ vpngateSwitchNext() {
                 vpngateInstallServices "$port" "$binType" || { startOk=false; break; }
             fi
             if vpngateStartBridge; then
-                sleep 2
+                sleep 0.5
                 if vpngateCheckBridge "$port"; then
                     startOk=true
                     break
@@ -12353,6 +12382,100 @@ vpngateRemoveCron() {
     echoContent green " ---> 已移除VPNGate自动优选定时任务"
 }
 
+# 当前给定的桥接端口是否有活跃连接（正在被用户/上游使用）
+# $1 = port；返回 0=正在使用 1=空闲
+vpngateOutboundInUse() {
+    local port=$1
+    [[ -n "$port" ]] || return 1
+    ss -tan state established 2>/dev/null | awk -v p="${port}" '
+        {
+            if ($4 ~ ":"p"$" || $5 ~ ":"p"$") n++
+        }
+        END { exit (n > 0) ? 0 : 1 }'
+}
+
+# 一次性写入 VPNGate 终态分流（单次事务、单次核心重启）：
+# 删除旧自动路由、注册/更新最终节点、清理旧节点、添加最终路由、可选默认出站
+# $1 = core  $2 = final nodes JSON 数组  $3 = final routes JSON 数组  $4 = default node id（可能为空）
+vpngateRoutingFinalize() {
+    local core=$1 addNodes=$2 routesJson=$3 defaultNode=${4:-}
+    [[ -n "$core" && "$core" != "null" ]] || return 1
+    socks5OutboundPaths
+    local finalIds keep keep2
+    finalIds=$(jq -r '.[].id' <<<"$addNodes" 2>/dev/null) || return 1
+    [[ -n "$finalIds" ]] || return 1
+    local delRoutes='[]' delNodes='[]'
+    if [[ -f "$s5State/routes.json" ]]; then
+        local _rids
+        _rids=$(jq -r '.routes[] | select(.id|startswith("route-vg-")) | .id' "$s5State/routes.json" 2>/dev/null)
+        if [[ -n "$_rids" ]]; then
+            delRoutes=$(jq -Rsc 'split("\n")|map(select(length>0))' <<<"$_rids")
+        fi
+    fi
+    if [[ -f "$s5State/outbounds.json" ]]; then
+        local _oldIds oid kid
+        _oldIds=$(jq -r '.nodes[] | select((.id|startswith("vpngate_")) or (.id|startswith("vpngate-"))) | .id' "$s5State/outbounds.json" 2>/dev/null)
+        if [[ -n "$_oldIds" ]]; then
+            while IFS= read -r oid; do
+                [[ -n "$oid" ]] || continue
+                keep=false
+                for kid in $(printf '%s\n' "$finalIds"); do
+                    if [[ "$oid" == "$kid" ]]; then keep=true; break; fi
+                done
+                [[ "$keep" == false ]] && delNodes=$(jq -c --arg x "$oid" '. += [$x]' <<<"$delNodes")
+            done <<<"$_oldIds"
+        fi
+    fi
+    local opsFile
+    opsFile=$(mktemp)
+    jq -n --arg core "$core" --argjson nodes "$addNodes" --argjson routes "$routesJson" \
+        --argjson delNodes "$delNodes" --argjson delRoutes "$delRoutes" --argjson defaultNode "$(jq -Rn --arg d "$defaultNode" 'if $d=="" then null else $d end')" \
+        '{ruleCore:$core,nodes_to_add:$nodes,routes_to_add:$routes,nodes_to_delete:$delNodes,routes_to_delete:$delRoutes,defaultNode:$defaultNode}' > "$opsFile"
+    local rc=0
+    socks5OutboundTransaction socks5OutboundBatch "$opsFile" >/dev/null 2>&1 || rc=1
+    rm -f "$opsFile"
+    return "$rc"
+}
+
+# 批量应用 SOCKS5 出站变更（单次事务、单次核心重启）
+# $1 = state 目录  $2 = ops JSON 路径
+socks5OutboundBatch() {
+    local state=$1 opsFile=$2
+    [[ -f "$opsFile" ]] || return 1
+    # 1) 删除旧自动路由（容错）
+    local rid
+    while IFS= read -r rid; do
+        [[ -n "$rid" ]] || continue
+        socks5OutboundDelete "$state" "route" "$rid" >/dev/null 2>&1 || true
+    done < <(jq -r '.routes_to_delete // [] | .[]?' "$opsFile" 2>/dev/null)
+    # 2) 注册/更新最终节点（置顶）
+    local node
+    while IFS= read -r node; do
+        [[ -n "$node" ]] || continue
+        socks5OutboundEditNode "$state" "$node" "false" "null" >/dev/null || return 1
+    done < <(jq -c '.nodes_to_add // [] | .[]?' "$opsFile" 2>/dev/null)
+    # 3) 可选的默认出站：改掉旧默认，再清理旧节点，避免节点删除因 default 被引用而失败
+    local defaultNode ruleCore
+    defaultNode=$(jq -r '.defaultNode // empty' "$opsFile" 2>/dev/null)
+    if [[ -n "$defaultNode" ]]; then
+        ruleCore=$(jq -r '.ruleCore // ""' "$opsFile" 2>/dev/null)
+        socks5OutboundSetDefault "$state" "$ruleCore" "$defaultNode" || return 1
+    fi
+    # 4) 清理不在最终集合中的旧节点（容错）
+    local d
+    while IFS= read -r d; do
+        [[ -n "$d" ]] || continue
+        socks5OutboundDelete "$state" "node" "$d" >/dev/null 2>&1 || true
+    done < <(jq -r '.nodes_to_delete // [] | .[]?' "$opsFile" 2>/dev/null)
+    # 5) 添加最终路由
+    local route
+    while IFS= read -r route; do
+        [[ -n "$route" ]] || continue
+        socks5OutboundSaveRoute "$state" "$route" "false" >/dev/null || return 1
+    done < <(jq -c '.routes_to_add // [] | .[]?' "$opsFile" 2>/dev/null)
+    return 0
+}
+
 # ===== VPNGate 节点失效检测（定时检测 + 自动补充失效节点）=====
 
 # 单个多出口链式出口槽位的健康检查：隧道在 + 桥接端口在 + 出口可回连
@@ -12431,7 +12554,7 @@ vpngateWatchDeployOne() {
             fi
         fi
         if vpngateStartBridge; then
-            sleep 2
+            sleep 0.5
             if vpngateCheckBridge "$port"; then
                 startOk=true
                 break
@@ -12745,20 +12868,7 @@ vpngateNodeWatchRun() {
         fi
     fi
 
-    socks5OutboundPaths
-    local _routingFail=0
-    # 清理所有旧的自动路由
-    if [[ -f "$s5State/routes.json" ]]; then
-        local oldRids
-        oldRids=$(jq -r '.routes[] | select(.id|startswith("route-vg-")) | .id' "$s5State/routes.json" 2>/dev/null)
-        if [[ -n "$oldRids" ]]; then
-            while IFS= read -r rid; do
-                [[ -n "$rid" ]] || continue
-                socks5OutboundTransaction socks5OutboundDelete route "$rid" >/dev/null 2>&1 || _routingFail=$((_routingFail+1))
-            done <<<"$oldRids"
-        fi
-    fi
-
+    # 批量写入分流（单次事务、单次核心重启）；未变化的出口只引用不写入
     local -a keepIds=()
     local -a keepNodes=()  # "id|name|port"
     for entry in "${allEntries[@]}"; do
@@ -12768,20 +12878,20 @@ vpngateNodeWatchRun() {
         keepNodes+=("$_cNodeId|$_cName|$_cPort")
     done
 
-    # 注册/更新最终节点
+    socks5OutboundPaths
+    local _routingFail=0
+    local _nodesFile _routesFile
+    _nodesFile=$(mktemp)
+    _routesFile=$(mktemp)
     for nodeEntry in "${keepNodes[@]}"; do
         [[ -n "$nodeEntry" ]] || continue
         IFS='|' read -r nId nName nPort <<<"$nodeEntry"
-        local node
-        node=$(jq -n --arg id "$nId" --arg name "$nName" --arg server "127.0.0.1" \
+        jq -cn --arg id "$nId" --arg name "$nName" --arg server "127.0.0.1" \
             --arg core "$core" --argjson port "$nPort" \
             --argjson tags "$tags" --argjson users "$users" \
-            '{id:$id,name:$name,server:$server,server_port:$port,version:"5",username:"",password:"",inbound_tags:$tags,inbound_core:$core,enabled:true}+$users')
-        socks5OutboundTransaction socks5OutboundEditNode "$node" "false" "null" || _routingFail=$((_routingFail+1))
+            '{id:$id,name:$name,server:$server,server_port:$port,version:"5",username:"",password:"",inbound_tags:$tags,inbound_core:$core,enabled:true}+$users' >> "$_nodesFile"
     done
-
-    # 按入站自动分配
-    local tagCount
+    local tagCount _defaultNode=""
     tagCount=$(echo "$tags" | jq 'length' 2>/dev/null || echo 0)
     if (( tagCount > 0 && finalCount > 0 )); then
         local iTag
@@ -12794,31 +12904,28 @@ vpngateNodeWatchRun() {
             oneNodeId="$_cNodeId"
             oneRouteId="route-vg-watch-$(date +%s)-$iTag"
             filteredUsers=$(echo "$users" | jq -c --arg tag "$oneTag" 'if .user_mode=="selected" then .user_refs=[.user_refs[]|select(.inbound_tag==$tag)] | if (.user_refs|length)==0 then {user_mode:"all",user_refs:[]} else . end else . end')
-            oneRoute=$(jq -n --arg id "$oneRouteId" --arg core "$core" --arg node "$oneNodeId" \
+            oneRoute=$(jq -cn --arg id "$oneRouteId" --arg core "$core" --arg node "$oneNodeId" \
                 --argjson tags "$oneTags" --argjson users "$filteredUsers" \
                 '{id:$id,core:$core,scope:"all",inbound_tags:$tags,outbound_node:$node,priority:100,enabled:true,domains:[],rule_sets:[],ip_cidrs:[]}+$users')
-            socks5OutboundTransaction socks5OutboundSaveRoute "$oneRoute" "false" || _routingFail=$((_routingFail+1))
+            printf '%s\n' "$oneRoute" >> "$_routesFile"
         done
     elif [[ ${#keepIds[@]} -gt 0 ]]; then
-        socks5OutboundTransaction socks5OutboundSetDefault "$core" "${keepIds[0]}" || _routingFail=$((_routingFail+1))
+        _defaultNode="${keepIds[0]}"
     fi
-
-    # 清理不在最终节点集合中的旧 VPNGate 节点
-    if [[ -f "$s5State/outbounds.json" ]]; then
-        local oldIds
-        oldIds=$(jq -r '.nodes[] | select((.id|startswith("vpngate_")) or (.id|startswith("vpngate-"))) | .id' "$s5State/outbounds.json" 2>/dev/null)
-        if [[ -n "$oldIds" ]]; then
-            while IFS= read -r oid; do
-                [[ -n "$oid" ]] || continue
-                local keep=false kid
-                for kid in "${keepIds[@]}"; do
-                    if [[ "$oid" == "$kid" ]]; then keep=true; break; fi
-                done
-                if [[ "$keep" == false ]]; then
-                    socks5OutboundTransaction socks5OutboundDelete node "$oid" >/dev/null 2>&1 || _routingFail=$((_routingFail+1))
-                fi
-            done <<<"$oldIds"
-        fi
+    local _nodesJson _routesJson _topologyChanged=true
+    _nodesJson=$(jq -cs '.' "$_nodesFile")
+    _routesJson=$(jq -cs '.' "$_routesFile")
+    rm -f "$_nodesFile" "$_routesFile"
+    if [[ -s "$vgState" ]]; then
+        local _prev _cur _iM
+        _prev=$(jq -r '.slots // [] | .[] | "\(.node_id):\(.port)"' "$vgState" 2>/dev/null | sort | tr '\n' ' ')
+        _cur=$(jq -r '.[] | "\(.id):\(.server_port)"' <<<"$_nodesJson" 2>/dev/null | sort | tr '\n' ' ')
+        [[ "$_prev" == "$_cur" ]] && _topologyChanged=false
+    fi
+    if [[ "$_topologyChanged" == true ]]; then
+        vpngateRoutingFinalize "$core" "$_nodesJson" "$_routesJson" "$_defaultNode" || _routingFail=$((_routingFail+1))
+    else
+        echoContent green " ---> 出口拓扑未变化（${finalCount} 个槽位），跳过分流重写与核心重启"
     fi
 
     # ---- 保存状态 ----
@@ -13859,6 +13966,10 @@ socks5OutboundTransaction() (
     socks5OutboundSaveRoute) route=$1 ;;
     socks5OutboundSetDefault)
         if [[ -n "$2" ]]; then ruleCore=$1; fi
+        ;;
+    socks5OutboundBatch)
+        route=null
+        ruleCore=$(jq -r '.ruleCore // ""' "$1" 2>/dev/null)
         ;;
     esac
     if [[ "$route" != null ]]; then
