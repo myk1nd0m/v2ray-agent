@@ -1287,14 +1287,14 @@ readConfigHostPathUUID() {
 showInstallStatus() {
     if [[ -n "${coreInstallType}" ]]; then
         if [[ "${coreInstallType}" == 1 ]]; then
-            if ps -ef 2>/dev/null | grep "[x]ray/xray" | grep -v "vpngate/bridge.json" | grep -q .; then
+            if coreMainAlive '[x]ray/xray'; then
                 echoContent yellow "\n核心: Xray-core[运行中]"
             else
                 echoContent yellow "\n核心: Xray-core[未运行]"
             fi
 
         elif [[ "${coreInstallType}" == 2 ]]; then
-            if ps -ef 2>/dev/null | grep "[s]ing-box/sing-box" | grep -v "vpngate/bridge.json" | grep -q .; then
+            if coreMainAlive '[s]ing-box'; then
                 echoContent yellow "\n核心: sing-box[运行中]"
             else
                 echoContent yellow "\n核心: sing-box[未运行]"
@@ -3086,9 +3086,9 @@ updateXray() {
 checkGFWStatue() {
     readInstallType
     echoContent skyBlue "\n进度 $1/${totalProgress} : 验证服务启动状态"
-    if [[ "${coreInstallType}" == "1" ]] && ps -ef 2>/dev/null | grep "[x]ray/xray" | grep -v "vpngate/bridge.json" | grep -q .; then
+    if [[ "${coreInstallType}" == "1" ]] && coreMainAlive '[x]ray/xray'; then
         echoContent green " ---> 服务启动成功"
-    elif [[ "${coreInstallType}" == "2" ]] && ps -ef 2>/dev/null | grep "[s]ing-box/sing-box" | grep -v "vpngate/bridge.json" | grep -q .; then
+    elif [[ "${coreInstallType}" == "2" ]] && coreMainAlive '[s]ing-box'; then
         echoContent green " ---> 服务启动成功"
     else
         echoContent red " ---> 服务启动失败，请检查终端是否有日志打印"
@@ -3236,10 +3236,39 @@ handleHysteria() {
     fi
 }
 
+# 检测主核心进程是否存在（排除 VPNGate 桥接进程：配置路径含 vpngate/.../bridge.json）
+coreMainAlive() {
+    local pattern=$1
+    ps -ef 2>/dev/null | grep "$pattern" | grep -v -E "vpngate/.*bridge\.json" | grep -q .
+}
+
+# 等待主核心进程退出；等待超时后回退到直接 TERM/KILL。返回 0=已停止, 返回 1=仍在运行
+coreMainStop() {
+    local pattern=$1 i pids
+    for i in $(seq 1 30); do
+        coreMainAlive "$pattern" || return 0
+        sleep 1
+    done
+    pids=$(ps -ef 2>/dev/null | grep "$pattern" | grep -v -E "vpngate/.*bridge\.json" | awk '{print $2}')
+    [[ -n "$pids" ]] || return 0
+    echoContent yellow " ---> 核心进程未完全退出，尝试直接终止 (PID=${pids})"
+    kill -TERM $pids 2>/dev/null || true
+    for i in $(seq 1 10); do
+        coreMainAlive "$pattern" || break
+        sleep 1
+    done
+    pids=$(ps -ef 2>/dev/null | grep "$pattern" | grep -v -E "vpngate/.*bridge\.json" | awk '{print $2}')
+    [[ -n "$pids" ]] || return 0
+    kill -KILL $pids 2>/dev/null || true
+    sleep 1
+    coreMainAlive "$pattern" && return 1 || return 0
+}
+
+
 # 操作sing-box
 handleSingBox() {
     local _hasSbProc=false
-    if ps -ef 2>/dev/null | grep "[s]ing-box" | grep -v "vpngate/bridge.json" | grep -q .; then
+    if coreMainAlive '[s]ing-box'; then
         _hasSbProc=true
     fi
     if [[ -n "${configPath}" ]] && [[ "$1" == "start" ]]; then
@@ -3275,10 +3304,20 @@ handleSingBox() {
             rc-service sing-box stop
         fi
     fi
-    sleep 1
+    if [[ "$1" == "stop" ]]; then
+        # 停止：服务管理器 stop 后等待进程真正退出，超时回退到 TERM/KILL
+        coreMainStop '[s]ing-box' || true
+    else
+        sleep 1
+        local _si
+        for _si in $(seq 1 15); do
+            coreMainAlive '[s]ing-box' && break
+            sleep 1
+        done
+    fi
 
     local _hasSbProcAfter=false
-    if ps -ef 2>/dev/null | grep "[s]ing-box" | grep -v "vpngate/bridge.json" | grep -q .; then
+    if coreMainAlive '[s]ing-box'; then
         _hasSbProcAfter=true
     fi
 
@@ -3298,7 +3337,7 @@ handleSingBox() {
             echoContent green " ---> sing-box关闭成功"
         else
             echoContent red " ---> sing-box关闭失败"
-            echoContent red "请手动执行【ps -ef|grep -v grep|grep sing-box|grep -v vpngate/bridge.json|awk '{print \$2}'|xargs kill -9】"
+            echoContent red "请手动执行【ps -ef|grep -v grep|grep sing-box|grep -v -E 'vpngate/.*bridge.json'|awk '{print \$2}'|xargs kill -9】"
             [[ "${2:-}" == "transaction" ]] && return 1
             exit 0
         fi
@@ -3311,7 +3350,7 @@ handleXray() {
         socks5OutboundRefreshXray || return 1
     fi
     local _hasXrayProc=false
-    if ps -ef 2>/dev/null | grep "[x]ray/xray" | grep -v "vpngate/bridge.json" | grep -q .; then
+    if coreMainAlive '[x]ray/xray'; then
         _hasXrayProc=true
     fi
     if [[ -n $(find /bin /usr/bin -name "systemctl") ]] && [[ -n $(find /etc/systemd/system/ -name "xray.service") ]]; then
@@ -3328,10 +3367,19 @@ handleXray() {
         fi
     fi
 
-    sleep 0.8
+    if [[ "$1" == "stop" ]]; then
+        coreMainStop '[x]ray/xray' || true
+    else
+        sleep 0.8
+        local _xi
+        for _xi in $(seq 1 15); do
+            coreMainAlive '[x]ray/xray' && break
+            sleep 1
+        done
+    fi
 
     local _hasXrayProcAfter=false
-    if ps -ef 2>/dev/null | grep "[x]ray/xray" | grep -v "vpngate/bridge.json" | grep -q .; then
+    if coreMainAlive '[x]ray/xray'; then
         _hasXrayProcAfter=true
     fi
 
@@ -3349,7 +3397,7 @@ handleXray() {
             echoContent green " ---> Xray关闭成功"
         else
             echoContent red "xray关闭失败"
-            echoContent red "请手动执行【ps -ef|grep -v grep|grep xray|grep -v vpngate/bridge.json|awk '{print \$2}'|xargs kill -9】"
+            echoContent red "请手动执行【ps -ef|grep -v grep|grep xray|grep -v -E 'vpngate/.*bridge.json'|awk '{print \$2}'|xargs kill -9】"
             [[ "${2:-}" == "transaction" ]] && return 1
             exit 0
         fi
@@ -9277,7 +9325,7 @@ xrayRoutingUnlock() {
 }
 
 xrayRoutingRunning() {
-    pgrep -f "^${xrBin} run" >/dev/null 2>&1
+    coreMainAlive '[x]ray/xray'
 }
 
 # Publish a verified candidate with a persistent rollback journal outside confdir.
@@ -11995,13 +12043,14 @@ vpngateAutoSelectBest() {
 
     # 清理旧的自动分配路由
     socks5OutboundPaths
+    local _routingFail=0
     if [[ -f "$s5State/routes.json" ]]; then
         local oldRouteIds
         oldRouteIds=$(jq -r '.routes[] | select(.id|startswith("route-vg-")) | .id' "$s5State/routes.json" 2>/dev/null)
         if [[ -n "$oldRouteIds" ]]; then
             while IFS= read -r rid; do
                 [[ -n "$rid" ]] || continue
-                socks5OutboundTransaction socks5OutboundDelete route "$rid" >/dev/null 2>&1 || true
+                socks5OutboundTransaction socks5OutboundDelete route "$rid" >/dev/null 2>&1 || _routingFail=$((_routingFail+1))
             done <<<"$oldRouteIds"
         fi
     fi
@@ -12014,7 +12063,7 @@ vpngateAutoSelectBest() {
             --arg core "$core" --argjson port "${finalPorts[$iNode]}" \
             --argjson tags "$tags" --argjson users "$users" \
             '{id:$id,name:$name,server:$server,server_port:$port,version:"5",username:"",password:"",inbound_tags:$tags,inbound_core:$core,enabled:true}+$users')
-        socks5OutboundTransaction socks5OutboundEditNode "$node" "false" "null" || true
+        socks5OutboundTransaction socks5OutboundEditNode "$node" "false" "null" || _routingFail=$((_routingFail+1))
     done
 
     # 按入站自动分配
@@ -12032,10 +12081,10 @@ vpngateAutoSelectBest() {
             oneRoute=$(jq -n --arg id "$oneRouteId" --arg core "$core" --arg node "$oneNodeId" \
                 --argjson tags "$oneTags" --argjson users "$filteredUsers" \
                 '{id:$id,core:$core,scope:"all",inbound_tags:$tags,outbound_node:$node,priority:100,enabled:true,domains:[],rule_sets:[],ip_cidrs:[]}+$users')
-            socks5OutboundTransaction socks5OutboundSaveRoute "$oneRoute" "false" || true
+            socks5OutboundTransaction socks5OutboundSaveRoute "$oneRoute" "false" || _routingFail=$((_routingFail+1))
         done
     else
-        socks5OutboundTransaction socks5OutboundSetDefault "$core" "${finalIds[0]}" || true
+        socks5OutboundTransaction socks5OutboundSetDefault "$core" "${finalIds[0]}" || _routingFail=$((_routingFail+1))
     fi
 
     # 清理不在本次结果中的旧VPNGate节点
@@ -12051,7 +12100,7 @@ vpngateAutoSelectBest() {
                     if [[ "$oid" == "$kid" ]]; then keep=true; break; fi
                 done
                 if [[ "$keep" == "false" ]]; then
-                    socks5OutboundTransaction socks5OutboundDelete node "$oid" >/dev/null 2>&1 || true
+                    socks5OutboundTransaction socks5OutboundDelete node "$oid" >/dev/null 2>&1 || _routingFail=$((_routingFail+1))
                 fi
             done <<<"$oldIds"
         fi
@@ -12082,6 +12131,16 @@ vpngateAutoSelectBest() {
     chmod 600 "$vgState" 2>/dev/null || true
 
     rm -f "$lockFile"
+
+    if (( ${_routingFail} > 0 )); then
+        echoContent yellow " ---> 警告：分流路由更新有 ${_routingFail} 次事务未成功（节点/路由未写入真实配置）"
+        if [[ "$core" == "sing-box" ]]; then
+            echoContent yellow " ---> VPNGate隧道/桥接已正常运行；请手动重启核心并检查备份：systemctl restart sing-box.service"
+        else
+            echoContent yellow " ---> VPNGate隧道/桥接已正常运行；请手动重启核心并检查备份：systemctl restart xray.service"
+        fi
+        echoContent yellow " ---> 备份目录：$(ls -dt /etc/v2ray-agent/socks5/backup/* 2>/dev/null | head -1)"
+    fi
     echoContent green "\n ---> VPNGate自动优选完成，当前保留/上线 ${#finalIds[@]} 个出口"
     for ((si=0; si<${#finalIds[@]}; si++)); do
         echoContent green "  - ${finalNames[$si]} | $(awk -v b="${finalDl[$si]}" 'BEGIN{printf "%.2f Mbps", b*8/1000000}') | score=${finalScore[$si]} | ping=${finalPing[$si]}ms | ${finalKinds[$si]}"
@@ -13155,7 +13214,7 @@ socks5OutboundTransaction() (
     for core in "${cores[@]}"; do
         if [[ "$core" == xray ]]; then
             xrayRoutingRunning && runningCores+=(xray)
-        elif pgrep -f "^${s5SBin} run" >/dev/null 2>&1; then runningCores+=(sing-box); fi
+        elif coreMainAlive '[s]ing-box'; then runningCores+=(sing-box); fi
     done
     if [[ "$callback" == socks5OutboundSetDefault && -z "$2" ]] &&
         jq -e --arg core "$1" '.defaults[$core]==null' "$work/state/routes.json" >/dev/null; then
@@ -14203,11 +14262,11 @@ reloadCore() {
         for core in "$@"; do
             case "$core" in
             xray)
-                handleXray stop transaction || return 1
+                handleXray stop transaction || echoContent yellow " ---> xray 停止失败，将尝试重新启动"
                 handleXray start transaction staged || return 1
                 ;;
             sing-box)
-                handleSingBox stop transaction || return 1
+                handleSingBox stop transaction || echoContent yellow " ---> sing-box 停止失败，将尝试重新启动"
                 handleSingBox start transaction staged || return 1
                 ;;
             *) return 1 ;;
