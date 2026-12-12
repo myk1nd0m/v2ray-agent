@@ -10022,6 +10022,86 @@ vpngateInstallOpenVPN() {
     return 0
 }
 
+# ===== VPNGate 端口池管理 =====
+# 新端口策略：优先沿用 slot 对应端口(31288+slot)，再在 31288-31299 池内挑空闲端口；
+# 已淘汰/已释放的端口自动变回空闲，无需批量扫描。
+# $1 = preferred (可选)  $2 = 已预留/保留的端口（空格分隔）
+vpngatePickFreePort() {
+    local preferred=${1:-31289}
+    local reserved=${2:-}
+    local start end p
+    start=${vpngatePortPoolStart:-31288}
+    end=${vpngatePortPoolEnd:-31299}
+    # 1) 先用 preferred（池内且空闲且未预留）
+    if [[ -n "$preferred" && "$preferred" =~ ^[0-9]+$ ]] && (( preferred >= start && preferred <= end )) \
+       && ! vpngatePortBusy "$preferred" \
+       && ! vpngatePortReserved "$preferred" "$reserved"; then
+        echo "$preferred"
+        return 0
+    fi
+    # 2) 池内扫描
+    for p in $(seq "$start" "$end"); do
+        if vpngatePortBusy "$p"; then continue; fi
+        if vpngatePortReserved "$p" "$reserved"; then continue; fi
+        echo "$p"
+        return 0
+    done
+    # 3) 兜底：池外短扫（保底避免空报）
+    for p in $(seq "$((end+1))" "$((end+20))"); do
+        if vpngatePortBusy "$p"; then continue; fi
+        if vpngatePortReserved "$p" "$reserved"; then continue; fi
+        echo "$p"
+        return 0
+    done
+    echo "$preferred"
+}
+
+# 检测端口是否被真实监听占用；$1 = port；返回 0=占用 1=空闲
+vpngatePortBusy() {
+    local port=$1
+    [[ -n "$port" ]] || return 1
+    if ss -ltn 2>/dev/null | awk '{print $4}' | grep -q ":${port}$"; then
+        return 0
+    fi
+    return 1
+}
+
+# 检测端口是否在预留列表里；$1 = port  $2 = 空格分隔列表
+vpngatePortReserved() {
+    local port=$1 reserved=${2:-}
+    [[ -n "$reserved" ]] || return 1
+    local f
+    for f in $reserved; do
+        if [[ "$f" == "$port" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# 打印端口占用一览（一目了然）；$1 = 本次将保留的端口（空格分隔）
+vpngateShowPortMap() {
+    local reserved=${1:-}
+    local start end p
+    start=${vpngatePortPoolStart:-31288}
+    end=${vpngatePortPoolEnd:-31299}
+    echoContent skyBlue " ---> 端口一览（${start}-${end}）："
+    for p in $(seq "$start" "$end"); do
+        local state="空闲"
+        local owner=""
+        if vpngatePortReserved "$p" "$reserved"; then
+            state="本次保留"
+        elif vpngatePortBusy "$p"; then
+            state="占用(监听)"
+            if vpngateOutboundInUse "$p"; then state="占用(使用中)"; fi
+        fi
+        local slotInfo
+        slotInfo=$(jq -r --arg p "$p" '.slots[]? | select((.port|tostring)==$p) | "槽位\(.slot)(\(.name))"' "$vgState" 2>/dev/null | head -1)
+        [[ -n "$slotInfo" ]] && owner=" $slotInfo"
+        printf '   %s  %-10s%s\n' "$p" "$state" "$owner"
+    done
+}
+
 vpngatePickBridgePort() {
     local preferred=${1:-31289}
     local port="$preferred"
@@ -11003,7 +11083,7 @@ vpngateSetupChain() {
         fi
         vpngateUseSlot "$slot"
         local port
-        port=$(vpngatePickBridgePort "$((31288 + slot))")
+        port=$(vpngatePickFreePort "$((31288 + slot))")
 
         printf '%s\n' "$row" > "$vgSelected"
         chmod 600 "$vgSelected"
@@ -11027,15 +11107,7 @@ vpngateSetupChain() {
                 echoContent yellow " ---> 端口/启动冲突，换端口重试(${tryN}/2)..."
                 vpngateStopBridge
                 sleep 1
-                local newPort=$((port + tryN - 1))
-                local _np
-                for _np in $(seq "$newPort" $((newPort + 15))); do
-                    if ! ss -ltn 2>/dev/null | awk '{print $4}' | grep -q ":${_np}$"; then
-                        newPort="$_np"
-                        break
-                    fi
-                done
-                port="$newPort"
+                port=$(vpngatePickFreePort "$((port + 1))" "$port")
                 printf '%s\n' "$port" > "$vgBridgePortFile"
                 vpngateWriteBridgeConfig "$port" "$binType" || { startOk=false; break; }
                 vpngateInstallServices "$port" "$binType" || { startOk=false; break; }
@@ -11704,6 +11776,11 @@ vpngateAutoSelectBest() {
         done
     fi
 
+    # 端口占用一览：在线 incumbent 端口标记为保留/占用，其余即为空闲可分配
+    local _mapPorts=""
+    [[ -s "$incumbentsFile" ]] && _mapPorts=$(awk -F'\t' '$11=="true" && $9 ~ /^[0-9]+$/ {printf "%s ", $9}' "$incumbentsFile" 2>/dev/null)
+    vpngateShowPortMap "$_mapPorts"
+
     # 测量阶段使用临时槽位（不影响当前在线槽位）
     local tempSlot=9
     vpngateUseSlot "$tempSlot"
@@ -11751,14 +11828,10 @@ vpngateAutoSelectBest() {
         vpngateUseSlot "$tempSlot"
         local port basePort
         basePort=$((31289 + ((tested - 1) % 10)))
-        port="$basePort"
-        local _pTry
-        for _pTry in $(seq "$basePort" $((basePort + 15))); do
-            if ! ss -ltn 2>/dev/null | awk '{print $4}' | grep -q ":${_pTry}$"; then
-                port="$_pTry"
-                break
-            fi
-        done
+        # 本次将在线的 incumbent 端口作为保留列表，挑池内空闲端口（避免与在线节点冲突）
+        local _livePorts=""
+        _livePorts=$(awk -F'\t' '$11=="true" && $9 ~ /^[0-9]+$/ {printf "%s ", $9}' "$incumbentsFile" 2>/dev/null)
+        port=$(vpngatePickFreePort "$basePort" "$_livePorts")
         printf '%s\n' "$port" > "$vgBridgePortFile"
 
         if ! vpngateDecodeRowToFile "$row" "$vgOvpn"; then
@@ -11787,15 +11860,7 @@ vpngateAutoSelectBest() {
                 echoContent yellow " ---> 端口/启动冲突，换端口重试(${tryN}/2)..."
                 vpngateStopBridge
                 sleep 1
-                local newPort=$((port + tryN - 1))
-                local _np
-                for _np in $(seq "$newPort" $((newPort + 15))); do
-                    if ! ss -ltn 2>/dev/null | awk '{print $4}' | grep -q ":${_np}$"; then
-                        newPort="$_np"
-                        break
-                    fi
-                done
-                port="$newPort"
+                port=$(vpngatePickFreePort "$((port + 1))" "$_livePorts $port")
                 printf '%s\n' "$port" > "$vgBridgePortFile"
                 if ! vpngateWriteBridgeConfig "$port" "$binType"; then
                     echoContent yellow " ---> 跳过(桥接配置失败/重试): ${ipR}"
@@ -11979,7 +12044,10 @@ vpngateAutoSelectBest() {
 
         vpngateUseSlot "$slotN"
         local dPort
-        dPort=$(vpngatePickBridgePort "$((31288 + slotN))")
+        # 保留的/已部署的端口优先占用；优先 slot 对应端口；池内挑空闲
+        local _reservedPorts=""
+        _reservedPorts=$(printf '%s ' "${finalPorts[@]}")
+        dPort=$(vpngatePickFreePort "$((31288 + slotN))" "$_reservedPorts")
 
         if ! vpngateDecodeRowToFile "$rowDecoded" "$vgOvpn"; then
             echoContent yellow " ---> 部署失败(解码): ${ipR}"
@@ -12006,15 +12074,7 @@ vpngateAutoSelectBest() {
                 echoContent yellow " ---> 端口/启动冲突，换端口重试(${tryN2}/2)..."
                 vpngateStopBridge
                 sleep 1
-                local newPort=$((dPort + tryN2 - 1))
-                local _np
-                for _np in $(seq "$newPort" $((newPort + 15))); do
-                    if ! ss -ltn 2>/dev/null | awk '{print $4}' | grep -q ":${_np}$"; then
-                        newPort="$_np"
-                        break
-                    fi
-                done
-                dPort="$newPort"
+                dPort=$(vpngatePickFreePort "$((dPort + 1))" "$_reservedPorts $dPort")
                 printf '%s\n' "$dPort" > "$vgBridgePortFile"
                 if ! vpngateWriteBridgeConfig "$dPort" "$binType"; then
                     echoContent yellow " ---> 部署失败(桥接配置/重试): ${ipR}"
@@ -12182,6 +12242,7 @@ vpngateAutoSelectBest() {
         fi
         echoContent yellow " ---> 备份目录：$(ls -dt /etc/v2ray-agent/socks5/backup/* 2>/dev/null | head -1)"
     fi
+    vpngateShowPortMap ""
     echoContent green "\n ---> VPNGate自动优选完成，当前保留/上线 ${#finalIds[@]} 个出口"
     for ((si=0; si<${#finalIds[@]}; si++)); do
         echoContent green "  - ${finalNames[$si]} | $(awk -v b="${finalDl[$si]}" 'BEGIN{printf "%.2f Mbps", b*8/1000000}') | score=${finalScore[$si]} | ping=${finalPing[$si]}ms | ${finalKinds[$si]}"
@@ -12218,7 +12279,7 @@ vpngateSwitchNext() {
 
     local binType port
     binType=$(vpngateEnsureBridgeBinary) || return 1
-    port=$(vpngatePickBridgePort 31289)
+    port=$(vpngatePickFreePort 31289)
 
     local total=${#candidates[@]}
     local tries=0 i idx row
@@ -12260,15 +12321,7 @@ vpngateSwitchNext() {
                 echoContent yellow " ---> 端口/启动冲突，换端口重试(${tryN}/2)..."
                 vpngateStopBridge
                 sleep 1
-                local newPort=$((port + tryN - 1))
-                local _np
-                for _np in $(seq "$newPort" $((newPort + 15))); do
-                    if ! ss -ltn 2>/dev/null | awk '{print $4}' | grep -q ":${_np}$"; then
-                        newPort="$_np"
-                        break
-                    fi
-                done
-                port="$newPort"
+                port=$(vpngatePickFreePort "$((port + 1))" "$port")
                 printf '%s\n' "$port" > "$vgBridgePortFile"
                 vpngateWriteBridgeConfig "$port" "$binType" || { startOk=false; break; }
                 vpngateInstallServices "$port" "$binType" || { startOk=false; break; }
@@ -12500,12 +12553,12 @@ vpngateSlotAlive() {
 # $1 = csv row  $2 = slot  $3 = outFile（输出 "port<TAB>dl<TAB>latency"）
 # 返回0成功1失败；进度消息打印到 stdout 并正常使用 echoContent
 vpngateWatchDeployOne() {
-    local row=$1 slot=$2 outFile=$3
+    local row=$1 slot=$2 outFile=$3 reserved=${4:-}
     local binType ipR port latency dl measure
     binType=$(vpngateEnsureBridgeBinary) || return 1
     ipR=$(vpngateSelectRowField "$row" 2)
     vpngateUseSlot "$slot"
-    port=$(vpngatePickBridgePort "$((31288 + slot))")
+    port=$(vpngatePickFreePort "$((31288 + slot))" "${reserved:-}")
 
     if ! vpngateDecodeRowToFile "$row" "$vgOvpn"; then
         echoContent yellow " ---> 跳过(配置解码失败): ${ipR}"
@@ -12534,15 +12587,7 @@ vpngateWatchDeployOne() {
             echoContent yellow " ---> 端口/启动冲突，换端口重试(${tryN}/2)..."
             vpngateStopBridge >/dev/null 2>&1 || true
             sleep 1
-            local newPort=$((port + tryN - 1))
-            local _np
-            for _np in $(seq "$newPort" $((newPort + 15))); do
-                if ! ss -ltn 2>/dev/null | awk '{print $4}' | grep -q ":${_np}$"; then
-                    newPort="$_np"
-                    break
-                fi
-            done
-            port="$newPort"
+            port=$(vpngatePickFreePort "$((port + 1))" "${reserved:-} $port")
             printf '%s\n' "$port" > "$vgBridgePortFile"
             if ! vpngateWriteBridgeConfig "$port" "$binType"; then
                 echoContent yellow " ---> 跳过(桥接配置失败/重试): ${ipR}"
@@ -12586,7 +12631,7 @@ vpngateWatchDeployOne() {
 # $1 = slot  $2 = 被淘汰失效节点的 IP  $3 = 排除 IP 列表文件(健康槽位IP)
 # outFile（$4）输出 "port<TAB>dl<TAB>latency<TAB>row"；返回0成功1失败
 vpngateWatchReplenishOne() {
-    local slot=$1 deadIp=$2 excludedFile=$3 outFile=$4
+    local slot=$1 deadIp=$2 excludedFile=$3 outFile=$4 reserved=${5:-}
     local excl candidates=() filteredRows=() row ip mx
     excl=$(mktemp)
     cat "$excludedFile" > "$excl" 2>/dev/null || true
@@ -12634,7 +12679,7 @@ vpngateWatchReplenishOne() {
         local deployOut
         deployOut=$(mktemp)
         local rc=0
-        vpngateWatchDeployOne "$row" "$slot" "$deployOut" || rc=$?
+        vpngateWatchDeployOne "$row" "$slot" "$deployOut" "$reserved" || rc=$?
         if [[ ${rc} -ne 0 || ! -f "$deployOut" || -z "$(cat "$deployOut" 2>/dev/null)" ]]; then
             echoContent yellow " ---> 跳过(部署/测速失败): ${ip}"
             rm -f "$deployOut"
@@ -12804,7 +12849,13 @@ vpngateNodeWatchRun() {
         local deployOut
         deployOut=$(mktemp)
         local rc=0
-        vpngateWatchReplenishOne "$sSlot" "$sIp" "$keptIpsFile" "$deployOut" || rc=$?
+        local _reservedPorts=""
+        for _keptEntry in "${keptSlots[@]}"; do
+            [[ -n "$_keptEntry" ]] || continue
+            _keptPort=$(echo "$_keptEntry" | cut -d'|' -f2)
+            [[ -n "$_keptPort" ]] && _reservedPorts="${_reservedPorts} ${_keptPort}"
+        done
+        vpngateWatchReplenishOne "$sSlot" "$sIp" "$keptIpsFile" "$deployOut" "$_reservedPorts" || rc=$?
         if [[ ${rc} -ne 0 || ! -f "$deployOut" || -z "$(cat "$deployOut" 2>/dev/null)" ]]; then
             echoContent red " ---> 补充槽位${sSlot}失败：没有健康候选节点"
             rm -f "$deployOut"
