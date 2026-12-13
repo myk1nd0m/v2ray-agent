@@ -11919,9 +11919,30 @@ vpngateAutoSelectBest() {
     local idx=0 tested=0 successCount=0 skippedUsed=0
     local row
     local testLimit=$totalFiltered
-    local needCount=$((count + backupCount))
 
-    echoContent green " ---> 候选节点 ${totalFiltered} 个，将按顺序测速并选出新可用节点（live ${count} + 备用 ${backupCount}，直到满足或候选耗尽，已记录节点将跳过）..."
+    # 先按实际可用的在线节点和现有备用节点计算缺口。空缺优先补齐，
+    # 不要为了与现有出口比较而固定测速 count+backupCount 个新节点；
+    # VPNGate逐节点测速很慢，10分钟定时任务可能因此一直被运行锁跳过。
+    local liveCount=0 existingBackupsJson='[]' curBackups=0 activeVacancies backupVacancies needCount
+    liveCount=$(awk -F'\t' '$11=="true"{n++} END{print n+0}' "$incumbentsFile" 2>/dev/null)
+    if [[ -f "$vgState" ]]; then
+        existingBackupsJson=$(jq -c '(.backups // [])' "$vgState" 2>/dev/null)
+        [[ -n "$existingBackupsJson" && "$existingBackupsJson" != "null" ]] || existingBackupsJson='[]'
+    fi
+    curBackups=$(echo "$existingBackupsJson" | jq 'length' 2>/dev/null)
+    [[ "$curBackups" =~ ^[0-9]+$ ]] || curBackups=0
+    activeVacancies=$((count - liveCount))
+    (( activeVacancies < 0 )) && activeVacancies=0
+    backupVacancies=$((backupCount - curBackups))
+    (( backupVacancies < 0 )) && backupVacancies=0
+    if (( activeVacancies + backupVacancies > 0 )); then
+        needCount=$((activeVacancies + backupVacancies))
+    else
+        # 池已满时仍然测速足量的新节点，以便和现有在线节点比较、择优替换。
+        needCount=$((count + backupCount))
+    fi
+
+    echoContent green " ---> 候选节点 ${totalFiltered} 个，将按顺序测速并选出新可用节点（在线缺口 ${activeVacancies} + 备用缺口 ${backupVacancies}，本轮需测速成功 ${needCount} 个；已记录节点将跳过）..."
 
     while IFS= read -r row || [[ -n "$row" ]]; do
         [[ -n "$row" ]] || continue
@@ -11947,7 +11968,7 @@ vpngateAutoSelectBest() {
         fi
 
         tested=$((tested+1))
-        echoContent skyBlue " ---> [测速 ${tested}/${testLimit} | 新可用 ${successCount}/${count}] ${countryR} ${ipR} ping=${pingR}ms bw=$(vpngateSpeedMbps "$speedR")Mbps score=${scoreR} log=${logTypeR}"
+        echoContent skyBlue " ---> [测速 ${tested}/${testLimit} | 新可用 ${successCount}/${needCount}] ${countryR} ${ipR} ping=${pingR}ms bw=$(vpngateSpeedMbps "$speedR")Mbps score=${scoreR} log=${logTypeR}"
 
         if ! vpngateProbeCandidate "$row"; then
             echoContent yellow " ---> 跳过(连通性失败): ${ipR}"
@@ -12031,7 +12052,7 @@ vpngateAutoSelectBest() {
 
         local dlMbps
         dlMbps=$(awk -v b="$dl" 'BEGIN{printf "%.2f", b*8/1000000}')
-        echoContent green " ---> 新候选可用: ${ipR} 实测=${dlMbps}Mbps 延迟=${latency}s score=${scoreR} (${successCount+1}/${count})"
+        echoContent green " ---> 新候选可用: ${ipR} 实测=${dlMbps}Mbps 延迟=${latency}s score=${scoreR} (${successCount+1}/${needCount})"
 
         local rowB64
         rowB64=$(printf '%s' "$row" | base64 | tr -d '\n')
@@ -12085,7 +12106,17 @@ vpngateAutoSelectBest() {
 
     local topFile
     topFile=$(mktemp)
-    sort -t$'\t' -k1,1nr -k2,2nr -k3,3n "$combinedFile" | head -n "$count" > "$topFile"
+    if (( activeVacancies > 0 || backupVacancies > 0 )); then
+        # 在线/备用池有缺口时，先保住当前可用出口，再将测速成功的新候选
+        # 交给在线补位及备用补充逻辑；不能只取混排前 count 条，否则
+        # 已有出口的排序可能挤掉填空所需的新节点，或把补备用的节点抢去替换在线出口。
+        awk -F'\t' '$8=="incumbent"' "$combinedFile" > "${topFile}.incumbents"
+        awk -F'\t' '$8=="new"' "$combinedFile" | sort -t$'\t' -k1,1nr -k2,2nr -k3,3n > "${topFile}.new"
+        cat "${topFile}.incumbents" "${topFile}.new" > "$topFile"
+        rm -f "${topFile}.incumbents" "${topFile}.new"
+    else
+        sort -t$'\t' -k1,1nr -k2,2nr -k3,3n "$combinedFile" | head -n "$count" > "$topFile"
+    fi
 
     local keepSlots=""
     local -a finalSlots=() finalPorts=() finalNames=() finalIds=() finalDl=() finalLat=() finalScore=() finalPing=() finalIps=() finalCountries=() finalKinds=()
@@ -12144,6 +12175,8 @@ vpngateAutoSelectBest() {
     while IFS=$'\t' read -r dl scoreR pingR lat ipR countryR name kind nodeId port slot rowb; do
         [[ -n "$kind" ]] || continue
         [[ "$kind" == "new" ]] || continue
+        # 只要可用在线出口达到目标即停止部署；若候选启动失败则继续尝试后续候选。
+        (( ${#finalIds[@]} >= count )) && break
 
         local slotN=""
         local s
@@ -12384,15 +12417,6 @@ vpngateAutoSelectBest() {
 
     # ---- 备用节点部署（standby，不启动服务）----
     # 现有备用条目保持；缺多少补多少（实测成功但未选中在线的候选）
-    local existingBackupsJson='[]'
-    if [[ -f "$vgState" ]]; then
-        local _rawBk
-        _rawBk=$(jq -c '(.backups // [])' "$vgState" 2>/dev/null)
-        [[ -n "$_rawBk" && "$_rawBk" != "null" ]] && existingBackupsJson="$_rawBk"
-    fi
-    local curBackups=0
-    curBackups=$(echo "$existingBackupsJson" | jq 'length' 2>/dev/null)
-    [[ "$curBackups" =~ ^[0-9]+$ ]] || curBackups=0
     local spareBackups=$(( backupCount - curBackups ))
     echoContent skyBlue " ---> 备用池：现有 ${curBackups} 个就位（保留），目标 ${backupCount} 个"
     local newBackupsJson='[]'
