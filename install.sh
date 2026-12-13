@@ -3275,12 +3275,17 @@ handleSingBox() {
     # 两个核心可同时安装，Xray 路由事务失败会错误地阻止 sing-box 启动。
     # 合并配置
     if [[ -f "/etc/v2ray-agent/sing-box/sing-box" ]] && [[ "${_hasSbProc}" == "true" ]] && [[ "$1" == "stop" ]]; then
-        singBoxMergeConfig
+        # 先验证新配置；合并失败时继续让现有进程服务，不能带病停机。
+        if ! singBoxMergeConfig; then
+            echoContent red " ---> sing-box配置合并/校验失败，保持当前核心运行，拒绝停止"
+            return 1
+        fi
     elif [[ -f "/etc/v2ray-agent/sing-box/sing-box" ]] && [[ "${_hasSbProc}" == "false" ]] && [[ "$1" == "start" ]]; then
         if [[ "${3:-}" == "staged" && -f "/etc/v2ray-agent/sing-box/conf/config.json" ]]; then
             :
-        else
-            singBoxMergeConfig
+        elif ! singBoxMergeConfig; then
+            echoContent red " ---> sing-box配置合并/校验失败，取消启动"
+            return 1
         fi
     fi
     if [[ -n $(find /bin /usr/bin -name "systemctl") ]] && ls /etc/systemd/system/ | grep -q sing-box.service; then
