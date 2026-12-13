@@ -3271,9 +3271,8 @@ handleSingBox() {
     if coreMainAlive '[s]ing-box'; then
         _hasSbProc=true
     fi
-    if [[ -n "${configPath}" ]] && [[ "$1" == "start" ]]; then
-        socks5OutboundRefreshXray || return 1
-    fi
+    # sing-box 启动只需合并/校验自己的配置；不要误触发 Xray 路由刷新。
+    # 两个核心可同时安装，Xray 路由事务失败会错误地阻止 sing-box 启动。
     # 合并配置
     if [[ -f "/etc/v2ray-agent/sing-box/sing-box" ]] && [[ "${_hasSbProc}" == "true" ]] && [[ "$1" == "stop" ]]; then
         singBoxMergeConfig
