@@ -5790,9 +5790,9 @@ EOF
 }
 # 初始化本地订阅配置，避免重复生成账号节点
 initSubscribeLocalConfig() {
-    rm -rf /etc/v2ray-agent/subscribe_local/default/*
-    rm -rf /etc/v2ray-agent/subscribe_local/clashMeta/*
-    rm -rf /etc/v2ray-agent/subscribe_local/sing-box/*
+    local root=${1:-/etc/v2ray-agent/subscribe_local}
+    mkdir -p "$root/default" "$root/clashMeta" "$root/sing-box" || return 1
+    rm -f "$root/default/"* "$root/clashMeta/"* "$root/sing-box/"*
 }
 # 通用
 defaultBase64Code() {
@@ -5806,13 +5806,6 @@ defaultBase64Code() {
     local outputRoot=${accountSubscriptionLocalRoot:-/etc/v2ray-agent/subscribe_local}
     local user=
     user=$(echo "${email}" | awk -F "[-]" '{print $1}')
-    local vpngateNameSuffix=""
-    if declare -F vpngateChainSuffix >/dev/null 2>&1; then
-        vpngateNameSuffix=$(vpngateChainSuffix 2>/dev/null || true)
-    fi
-    if [[ -n "${vpngateNameSuffix}" && "${email}" != *"${vpngateNameSuffix}"* ]]; then
-        email="${email}${vpngateNameSuffix}"
-    fi
     if [[ "${type}" == "vlessXHTTPTLS" ]]; then
         local xhttpTLSURI
         xhttpTLSURI=$(buildVLESSXHTTPTLSURI "${add}" "${port}" "${id}" "${currentHost}" "${path}" "${currentXHTTPMode:-auto}" "${email}") || return 1
@@ -6345,9 +6338,27 @@ accountUserKey() {
 
 accountUserMatches() {
     local user=$1 selectedKey=$2 rawName key
-    rawName=$(jq -er '.email // .name // .username // empty | strings' <<<"${user}") || return 1
+    rawName=$(jq -er '.email // .name // .username // .user // empty | strings' <<<"${user}") || return 1
     key=$(accountUserKey "${rawName}")
     [[ "${key}" == "${selectedKey}" ]]
+}
+
+# Subscription mode separates original credentials from the dedicated -chain identities.
+accountUserIncluded() {
+    local user=$1 selectedKey=${2:-} mode=${3:-all} rawName isChain=false
+    [[ -z "$selectedKey" ]] || accountUserMatches "$user" "$selectedKey" || return 1
+    [[ "$mode" == all ]] && return 0
+    rawName=$(jq -er '.email // .name // .username // .user // empty | strings' <<<"${user}") || return 1
+    [[ "$rawName" == *-chain ]] && isChain=true
+    case "$mode" in
+    chain)
+        [[ "$isChain" == true ]] || return 1
+        jq -e --arg user "$rawName" 'any(.user_refs[]?; .user==$user)' \
+            "${vgState:-/etc/v2ray-agent/vpngate/state.json}" >/dev/null 2>&1
+        ;;
+    direct) [[ "$isChain" == false ]] ;;
+    *) return 1 ;;
+    esac
 }
 
 # 读取 Xray 与 sing-box 用户配置，合并成与订阅文件一致的用户列表。
@@ -6366,7 +6377,8 @@ collectAccountUsers() {
             }
             label=$(basename "${file}" .json)
             while IFS= read -r record; do
-                name=$(jq -er '.email // .name // .username // empty | strings' <<<"${record}") || continue
+                name=$(jq -er '.email // .name // .username // .user // empty | strings' <<<"${record}") || continue
+                [[ "$name" == *-chain ]] && continue
                 key=$(accountUserKey "${name}")
                 if [[ -z "${key}" || "${key}" == . || "${key}" == .. || "${key}" == */* || "${key}" == *$'\n'* || "${key}" == *$'\r'* ]]; then
                     echoContent red " ---> 用户名无法安全用于订阅路径: ${name} (${file})"
@@ -6419,21 +6431,35 @@ readAccountUsers() {
 showAccounts() {
     local accountViewKey=${2:-}
     local accountSubscriptionLocalRoot=${3:-/etc/v2ray-agent/subscribe_local}
-    local user line accountUsers
-    local vpngateAccountSuffix=""
+    local accountMode=${4:-direct}
+    local user line accountUsers chainCore
     readInstallType
+    # 链式订阅必须读取实际持有 chain 凭据的同一个核心，尤其是 Xray 和 sing-box 并装时。
+    if [[ "$accountMode" == chain ]]; then
+        chainCore=$(jq -r '.core // empty' "${vgState:-/etc/v2ray-agent/vpngate/state.json}" 2>/dev/null)
+        case "$chainCore" in
+        sing-box)
+            coreInstallType=2
+            configPath=/etc/v2ray-agent/sing-box/conf/config/
+            singBoxConfigPath=$configPath
+            ctlPath=/etc/v2ray-agent/sing-box/sing-box
+            ;;
+        xray)
+            coreInstallType=1
+            configPath=/etc/v2ray-agent/xray/conf/
+            ctlPath=/etc/v2ray-agent/xray/xray
+            ;;
+        esac
+    fi
     readInstallProtocolType
     readConfigHostPathUUID
     readSingBoxConfig || return 1
-    if declare -F vpngateChainSuffix >/dev/null 2>&1; then
-        vpngateAccountSuffix=$(vpngateChainSuffix 2>/dev/null || true)
-    fi
 
     echo
     echoContent skyBlue "\n进度 $1/${totalProgress} : 账号"
 
     if [[ -z "${accountViewKey}" ]]; then
-        initSubscribeLocalConfig
+        initSubscribeLocalConfig "$accountSubscriptionLocalRoot" || return 1
     else
         mkdir -p "${accountSubscriptionLocalRoot}/default" "${accountSubscriptionLocalRoot}/clashMeta" "${accountSubscriptionLocalRoot}/sing-box" || return 1
     fi
@@ -6444,11 +6470,11 @@ showAccounts() {
         accountUsers=$(readAccountUsers '(.inbounds[0].settings.clients//.inbounds[0].users)[]' "${configPath}02_VLESS_TCP_inbounds.json") || return 1
         while IFS= read -r user; do
             [[ -n "${user}" ]] || continue
-            if [[ -n "${accountViewKey}" ]] && ! accountUserMatches "${user}" "${accountViewKey}"; then continue; fi
+            if ! accountUserIncluded "${user}" "${accountViewKey}" "${accountMode}"; then continue; fi
             local email=
             email=$(echo "${user}" | jq -r .email//.name)
 
-            echoContent skyBlue "\n ---> 账号:${email}${vpngateAccountSuffix}"
+            echoContent skyBlue "\n ---> 账号:${email}"
             echo
             defaultBase64Code vlesstcp "${currentDefaultPort}${singBoxVLESSVisionPort}" "${email}" "$(echo "${user}" | jq -r .id//.uuid)" || return 1
         done <<<"${accountUsers}"
@@ -6461,7 +6487,7 @@ showAccounts() {
         accountUsers=$(readAccountUsers '(.inbounds[0].settings.clients//.inbounds[0].users)[]' "${configPath}03_VLESS_WS_inbounds.json") || return 1
         while IFS= read -r user; do
             [[ -n "${user}" ]] || continue
-            if [[ -n "${accountViewKey}" ]] && ! accountUserMatches "${user}" "${accountViewKey}"; then continue; fi
+            if ! accountUserIncluded "${user}" "${accountViewKey}" "${accountMode}"; then continue; fi
             local email=
             email=$(echo "${user}" | jq -r .email//.name)
 
@@ -6480,7 +6506,7 @@ showAccounts() {
 
             local count=
             while IFS= read -r line; do
-                echoContent skyBlue "\n ---> 账号:${email}${count}${vpngateAccountSuffix}"
+                echoContent skyBlue "\n ---> 账号:${email}${count}"
                 if [[ -n "${line}" ]]; then
                     defaultBase64Code vlessws "${vlessWSPort}" "${email}${count}" "$(echo "${user}" | jq -r .id//.uuid)" "${line}" "${vlessWSPath}" || return 1
                     count=$((count + 1))
@@ -6495,12 +6521,12 @@ showAccounts() {
         accountUsers=$(readAccountUsers '(.inbounds[0].settings.clients)[]' "${configPath}04_trojan_gRPC_inbounds.json") || return 1
         while IFS= read -r user; do
             [[ -n "${user}" ]] || continue
-            if [[ -n "${accountViewKey}" ]] && ! accountUserMatches "${user}" "${accountViewKey}"; then continue; fi
+            if ! accountUserIncluded "${user}" "${accountViewKey}" "${accountMode}"; then continue; fi
             local email=
             email=$(echo "${user}" | jq -r .email)
             local count=
             while IFS= read -r line; do
-                echoContent skyBlue "\n ---> 账号:${email}${count}${vpngateAccountSuffix}"
+                echoContent skyBlue "\n ---> 账号:${email}${count}"
                 echo
                 if [[ -n "${line}" ]]; then
                     defaultBase64Code trojangrpc "${currentDefaultPort}" "${email}${count}" "$(echo "${user}" | jq -r .password)" "${line}" || return 1
@@ -6522,7 +6548,7 @@ showAccounts() {
         accountUsers=$(readAccountUsers '(.inbounds[0].settings.clients//.inbounds[0].users)[]' "${configPath}05_VMess_WS_inbounds.json") || return 1
         while IFS= read -r user; do
             [[ -n "${user}" ]] || continue
-            if [[ -n "${accountViewKey}" ]] && ! accountUserMatches "${user}" "${accountViewKey}"; then continue; fi
+            if ! accountUserIncluded "${user}" "${accountViewKey}" "${accountMode}"; then continue; fi
             local email=
             email=$(echo "${user}" | jq -r .email//.name)
 
@@ -6533,7 +6559,7 @@ showAccounts() {
 
             local count=
             while IFS= read -r line; do
-                echoContent skyBlue "\n ---> 账号:${email}${count}${vpngateAccountSuffix}"
+                echoContent skyBlue "\n ---> 账号:${email}${count}"
                 echo
                 if [[ -n "${line}" ]]; then
                     defaultBase64Code vmessws "${vmessPort}" "${email}${count}" "$(echo "${user}" | jq -r .id//.uuid)" "${line}" "${vmessWSPath}" || return 1
@@ -6549,10 +6575,10 @@ showAccounts() {
         accountUsers=$(readAccountUsers '(.inbounds[0].settings.clients//.inbounds[0].users)[]' "${configPath}04_trojan_TCP_inbounds.json") || return 1
         while IFS= read -r user; do
             [[ -n "${user}" ]] || continue
-            if [[ -n "${accountViewKey}" ]] && ! accountUserMatches "${user}" "${accountViewKey}"; then continue; fi
+            if ! accountUserIncluded "${user}" "${accountViewKey}" "${accountMode}"; then continue; fi
             local email=
             email=$(echo "${user}" | jq -r .email//.name)
-            echoContent skyBlue "\n ---> 账号:${email}${vpngateAccountSuffix}"
+            echoContent skyBlue "\n ---> 账号:${email}"
 
             defaultBase64Code trojan "${currentDefaultPort}${singBoxTrojanPort}" "${email}" "$(echo "${user}" | jq -r .password)" || return 1
         done <<<"${accountUsers}"
@@ -6563,14 +6589,14 @@ showAccounts() {
         accountUsers=$(readAccountUsers '(.inbounds[0].settings.clients)[]' "${configPath}06_VLESS_gRPC_inbounds.json") || return 1
         while IFS= read -r user; do
             [[ -n "${user}" ]] || continue
-            if [[ -n "${accountViewKey}" ]] && ! accountUserMatches "${user}" "${accountViewKey}"; then continue; fi
+            if ! accountUserIncluded "${user}" "${accountViewKey}" "${accountMode}"; then continue; fi
 
             local email=
             email=$(echo "${user}" | jq -r .email)
 
             local count=
             while IFS= read -r line; do
-                echoContent skyBlue "\n ---> 账号:${email}${count}${vpngateAccountSuffix}"
+                echoContent skyBlue "\n ---> 账号:${email}${count}"
                 echo
                 if [[ -n "${line}" ]]; then
                     defaultBase64Code vlessgrpc "${currentDefaultPort}" "${email}${count}" "$(echo "${user}" | jq -r .id)" "${line}" || return 1
@@ -6598,7 +6624,7 @@ showAccounts() {
         accountUsers=$(readAccountUsers "${hysteriaUsersFilter}" "${hysteriaConfigPath}06_hysteria2_inbounds.json") || return 1
         while IFS= read -r user; do
             [[ -n "${user}" ]] || continue
-            if [[ -n "${accountViewKey}" ]] && ! accountUserMatches "${user}" "${accountViewKey}"; then continue; fi
+            if ! accountUserIncluded "${user}" "${accountViewKey}" "${accountMode}"; then continue; fi
             local hysteriaUserName hysteriaUserPassword
             hysteriaUserName=$(echo "${user}" | jq -r '.name // .email')
             hysteriaUserPassword=$(echo "${user}" | jq -r '.password // .auth')
@@ -6615,11 +6641,11 @@ showAccounts() {
         accountUsers=$(readAccountUsers '(.inbounds[1].settings.clients//.inbounds[0].users)[]' "${configPath}07_VLESS_vision_reality_inbounds.json") || return 1
         while IFS= read -r user; do
             [[ -n "${user}" ]] || continue
-            if [[ -n "${accountViewKey}" ]] && ! accountUserMatches "${user}" "${accountViewKey}"; then continue; fi
+            if ! accountUserIncluded "${user}" "${accountViewKey}" "${accountMode}"; then continue; fi
             local email=
             email=$(echo "${user}" | jq -r .email//.name)
 
-            echoContent skyBlue "\n ---> 账号:${email}${vpngateAccountSuffix}"
+            echoContent skyBlue "\n ---> 账号:${email}"
             echo
             defaultBase64Code vlessReality "$(getRealitySubscriptionPort vision)" "${email}" "$(echo "${user}" | jq -r .id//.uuid)" || return 1
         done <<<"${accountUsers}"
@@ -6630,11 +6656,11 @@ showAccounts() {
         accountUsers=$(readAccountUsers '(.inbounds[0].settings.clients//.inbounds[0].users)[]' "${configPath}08_VLESS_vision_gRPC_inbounds.json") || return 1
         while IFS= read -r user; do
             [[ -n "${user}" ]] || continue
-            if [[ -n "${accountViewKey}" ]] && ! accountUserMatches "${user}" "${accountViewKey}"; then continue; fi
+            if ! accountUserIncluded "${user}" "${accountViewKey}" "${accountMode}"; then continue; fi
             local email=
             email=$(echo "${user}" | jq -r .email//.name)
 
-            echoContent skyBlue "\n ---> 账号:${email}${vpngateAccountSuffix}"
+            echoContent skyBlue "\n ---> 账号:${email}"
             echo
             defaultBase64Code vlessRealityGRPC "$(getRealitySubscriptionPort grpc)" "${email}" "$(echo "${user}" | jq -r .id//.uuid)" || return 1
         done <<<"${accountUsers}"
@@ -6649,7 +6675,7 @@ showAccounts() {
         accountUsers=$(readAccountUsers '.inbounds[].users[]' "${tuicConfigPath}09_tuic_inbounds.json") || return 1
         while IFS= read -r user; do
             [[ -n "${user}" ]] || continue
-            if [[ -n "${accountViewKey}" ]] && ! accountUserMatches "${user}" "${accountViewKey}"; then continue; fi
+            if ! accountUserIncluded "${user}" "${accountViewKey}" "${accountMode}"; then continue; fi
             echoContent skyBlue "\n ---> 账号:$(echo "${user}" | jq -r .name)"
             echo
             defaultBase64Code tuic "${singBoxTuicPort}" "$(echo "${user}" | jq -r .name)" "$(echo "${user}" | jq -r .uuid)_$(echo "${user}" | jq -r .password)" || return 1
@@ -6663,7 +6689,7 @@ showAccounts() {
         accountUsers=$(readAccountUsers '.inbounds[]|.users[]' "${configPath}10_naive_inbounds.json") || return 1
         while IFS= read -r user; do
             [[ -n "${user}" ]] || continue
-            if [[ -n "${accountViewKey}" ]] && ! accountUserMatches "${user}" "${accountViewKey}"; then continue; fi
+            if ! accountUserIncluded "${user}" "${accountViewKey}" "${accountMode}"; then continue; fi
             echoContent skyBlue "\n ---> 账号:$(echo "${user}" | jq -r .username)"
             echo
             defaultBase64Code naive "${singBoxNaivePort}" "$(echo "${user}" | jq -r .username)" "$(echo "${user}" | jq -r .password)" || return 1
@@ -6682,7 +6708,7 @@ showAccounts() {
         accountUsers=$(readAccountUsers '(.inbounds[0].settings.clients//.inbounds[0].users)[]' "${configPath}11_VMess_HTTPUpgrade_inbounds.json") || return 1
         while IFS= read -r user; do
             [[ -n "${user}" ]] || continue
-            if [[ -n "${accountViewKey}" ]] && ! accountUserMatches "${user}" "${accountViewKey}"; then continue; fi
+            if ! accountUserIncluded "${user}" "${accountViewKey}" "${accountMode}"; then continue; fi
             local email=
             email=$(echo "${user}" | jq -r .email//.name)
 
@@ -6693,7 +6719,7 @@ showAccounts() {
 
             local count=
             while IFS= read -r line; do
-                echoContent skyBlue "\n ---> 账号:${email}${count}${vpngateAccountSuffix}"
+                echoContent skyBlue "\n ---> 账号:${email}${count}"
                 echo
                 if [[ -n "${line}" ]]; then
                     defaultBase64Code vmessHTTPUpgrade "${vmessHTTPUpgradePort}" "${email}${count}" "$(echo "${user}" | jq -r .id//.uuid)" "${line}" "${vmessHTTPUpgradePath}" || return 1
@@ -6709,7 +6735,7 @@ showAccounts() {
         accountUsers=$(readAccountUsers '(.inbounds[0].settings.clients//.inbounds[0].users)[]' "${configPath}12_VLESS_XHTTP_inbounds.json") || return 1
         while IFS= read -r user; do
             [[ -n "${user}" ]] || continue
-            if [[ -n "${accountViewKey}" ]] && ! accountUserMatches "${user}" "${accountViewKey}"; then continue; fi
+            if ! accountUserIncluded "${user}" "${accountViewKey}" "${accountMode}"; then continue; fi
             local email=
             email=$(echo "${user}" | jq -r .email//.name)
             echo
@@ -6717,7 +6743,7 @@ showAccounts() {
 
             local count=
             while IFS= read -r line; do
-                echoContent skyBlue "\n ---> 账号:${email}${count}${vpngateAccountSuffix}"
+                echoContent skyBlue "\n ---> 账号:${email}${count}"
                 if [[ -z "${line}" ]]; then
                     line=$(getPublicIP)
                 fi
@@ -6740,7 +6766,7 @@ showAccounts() {
         accountUsers=$(readAccountUsers '.inbounds[0].settings.clients[]?' "${configPath}14_VLESS_XHTTP_TLS_inbounds.json") || return 1
         while IFS= read -r user; do
             [[ -n "${user}" ]] || continue
-            if [[ -n "${accountViewKey}" ]] && ! accountUserMatches "${user}" "${accountViewKey}"; then continue; fi
+            if ! accountUserIncluded "${user}" "${accountViewKey}" "${accountMode}"; then continue; fi
             local email uuidValue
             email=$(echo "${user}" | jq -r '.email // .name')
             uuidValue=$(echo "${user}" | jq -r '.id // .uuid // .password')
@@ -6763,7 +6789,7 @@ showAccounts() {
         accountUsers=$(readAccountUsers '.inbounds[]|.users[]' "${configPath}13_anytls_inbounds.json") || return 1
         while IFS= read -r user; do
             [[ -n "${user}" ]] || continue
-            if [[ -n "${accountViewKey}" ]] && ! accountUserMatches "${user}" "${accountViewKey}"; then continue; fi
+            if ! accountUserIncluded "${user}" "${accountViewKey}" "${accountMode}"; then continue; fi
             echoContent skyBlue "\n ---> 账号:$(echo "${user}" | jq -r .name)"
             echo
             defaultBase64Code anytls "${singBoxAnyTLSPort}" "$(echo "${user}" | jq -r .name)" "$(echo "${user}" | jq -r .password)" || return 1
@@ -10709,7 +10735,190 @@ vpngatePrettyName() {
     printf 'VG-Chain-%s-%s(%s,%.0fms,Score:%s)' "$country" "$ip" "${speedMbps}Mbps" "${ping:-0}" "${score:-0}"
 }
 
-# 当VPNGate链式出口处于活动状态时，为账号名添加区分后缀（不改变订阅文件分组键）
+# 为直连账号创建独立的链式凭据副本。链式流量按认证用户匹配，不能只靠订阅名称区分。
+vpngateRandomUuid() {
+    if [[ -r /proc/sys/kernel/random/uuid ]]; then
+        cat /proc/sys/kernel/random/uuid
+    else
+        od -An -N16 -tx1 /dev/urandom | tr -d ' \n'
+    fi
+}
+
+vpngateRandomSecret() {
+    od -An -N24 -tx1 /dev/urandom | tr -d ' \n'
+}
+
+# $1 core $2 inbound tags JSON $3 selected user policy JSON
+# 输出 {original_user_refs:[...],chain_users:{user_mode:"selected",user_refs:[...]}}
+vpngateChainCloneAccounts() {
+    local core=$1 tags=$2 userPolicy=$3 dir refs ref tag user chainUser uuid secret file backupDir
+    socks5OutboundPaths
+    case "$core" in
+    sing-box) dir=$s5SB ;;
+    xray) dir=$s5XR ;;
+    *) return 1 ;;
+    esac
+    [[ -d "$dir" ]] || return 1
+
+    local discovered
+    discovered=$(socks5OutboundUsers "$core" "$tags") || return 1
+    if [[ "$(jq -r '.user_mode // "all"' <<<"$userPolicy")" == selected ]]; then
+        refs=$(jq -c '.user_refs // []' <<<"$userPolicy") || return 1
+    else
+        refs=$(jq -c '[.[]|select(.user|endswith("-chain")|not)|{inbound_tag,user}]' <<<"$discovered") || return 1
+    fi
+    jq -e 'type=="array" and length>0 and all(.[];(.inbound_tag|type)=="string" and (.user|type)=="string" and (.user|endswith("-chain")|not))' <<<"$refs" >/dev/null || {
+        echoContent red " ---> 当前入站没有可复制的认证账号；为避免把全部节点改成链式，取消设置"
+        return 1
+    }
+
+    backupDir=$(mktemp -d) || return 1
+    local cloneRefs='[]' originals='[]' failed=false
+    while IFS= read -r ref; do
+        [[ -n "$ref" ]] || continue
+        tag=$(jq -r '.inbound_tag' <<<"$ref")
+        user=$(jq -r '.user' <<<"$ref")
+        chainUser="${user}-chain"
+        originals=$(jq -c --arg tag "$tag" --arg user "$user" '. + [{inbound_tag:$tag,user:$user}]' <<<"$originals") || { failed=true; break; }
+
+        if jq -e --arg tag "$tag" --arg user "$chainUser" 'any(.[]; .inbound_tag==$tag and .user==$user)' <<<"$discovered" >/dev/null 2>&1; then
+            if ! jq -e --arg tag "$tag" --arg user "$user" --arg chainUser "$chainUser" \
+                'any(.chain_original_user_refs[]?; .inbound_tag==$tag and .user==$user) and
+                 any(.user_refs[]?; .inbound_tag==$tag and .user==$chainUser)' \
+                "${vgState:-/etc/v2ray-agent/vpngate/state.json}" >/dev/null 2>&1; then
+                echoContent red " ---> 链式账号名已被现有用户占用: ${tag}/${chainUser}；拒绝复用非本功能创建的凭据"
+                failed=true
+                break
+            fi
+            cloneRefs=$(jq -c --arg tag "$tag" --arg user "$chainUser" '. + [{inbound_tag:$tag,user:$user}]' <<<"$cloneRefs") || { failed=true; break; }
+            continue
+        fi
+
+        local found=false
+        for file in "$dir"/*.json; do
+            [[ -f "$file" && "$file" != "$dir/config.json" ]] || continue
+            if ! jq -e --arg core "$core" --arg tag "$tag" --arg user "$user" '
+                any(.inbounds[]?; .tag==$tag and
+                  (if $core=="sing-box" then
+                     any(.users[]?; (.name // .username // "")==$user)
+                   else
+                     any(.settings.clients[]?; (.email // .name // .username // .user // "")==$user) or
+                     any(.settings.users[]?; (.email // .name // .username // .user // "")==$user) or
+                     any(.settings.accounts[]?; (.email // .name // .username // .user // "")==$user)
+                   end))' "$file" >/dev/null 2>&1; then
+                continue
+            fi
+            found=true
+            if [[ ! -f "$backupDir/${file##*/}" ]]; then
+                cp -p "$file" "$backupDir/${file##*/}" || { failed=true; break; }
+            fi
+            uuid=$(vpngateRandomUuid)
+            secret=$(vpngateRandomSecret)
+            if ! jq --arg core "$core" --arg tag "$tag" --arg user "$user" --arg chainUser "$chainUser" --arg uuid "$uuid" --arg secret "$secret" '
+                def clone($name;$uuid;$secret):
+                  (if (.email|type)=="string" then .email=$name
+                   elif (.name|type)=="string" then .name=$name
+                   elif (.username|type)=="string" then .username=$name
+                   elif (.user|type)=="string" then .user=$name else . end)
+                  | (if (.id|type)=="string" then .id=$uuid else . end)
+                  | (if (.uuid|type)=="string" then .uuid=$uuid else . end)
+                  | (if (.password|type)=="string" then .password=$secret else . end)
+                  | (if (.pass|type)=="string" then .pass=$secret else . end)
+                  | (if (.auth|type)=="string" then .auth=$secret else . end);
+                .inbounds |= map(if .tag==$tag then
+                  if $core=="sing-box" then
+                    .users=((.users // []) + [(.users // [])[] | select((.name // .username // "")==$user) |
+                      clone($chainUser;$uuid;$secret)])
+                  else
+                    if (.settings.clients|type)=="array" then
+                      .settings.clients=(.settings.clients + [.settings.clients[] | select((.email // .name // .username // .user // "")==$user) | clone($chainUser;$uuid;$secret)]) else . end |
+                    if (.settings.users|type)=="array" then
+                      .settings.users=(.settings.users + [.settings.users[] | select((.email // .name // .username // .user // "")==$user) | clone($chainUser;$uuid;$secret)]) else . end |
+                    if (.settings.accounts|type)=="array" then
+                      .settings.accounts=(.settings.accounts + [.settings.accounts[] | select((.email // .name // .username // .user // "")==$user) | clone($chainUser;$uuid;$secret)]) else . end
+                  end
+                else . end)' "$file" >"$file.tmp"; then
+                failed=true
+                break
+            fi
+            if ! chmod 600 "$file.tmp" || ! mv -f "$file.tmp" "$file"; then
+                failed=true
+                break
+            fi
+            break
+        done
+        if [[ "$found" != true || "$failed" == true ]]; then
+            [[ "$failed" == true ]] || echoContent red " ---> 无法在核心配置中定位认证账号: ${tag}/${user}"
+            failed=true
+            break
+        fi
+        cloneRefs=$(jq -c --arg tag "$tag" --arg user "$chainUser" '. + [{inbound_tag:$tag,user:$user}]' <<<"$cloneRefs") || { failed=true; break; }
+    done < <(jq -c '.[]' <<<"$refs")
+
+    if [[ "$failed" == true ]]; then
+        for file in "$backupDir/"*; do
+            [[ -f "$file" ]] || continue
+            cp -p "$file" "$dir/${file##*/}" || true
+        done
+        rm -rf "$backupDir"
+        return 1
+    fi
+    rm -rf "$backupDir"
+    jq -cn --argjson original "$originals" --argjson clones "$cloneRefs" \
+        '{original_user_refs:$original,chain_users:{user_mode:"selected",user_refs:($clones|unique_by([.inbound_tag,.user]))}}'
+}
+
+# Remove only the generated chain identities; original direct credentials remain untouched.
+vpngateChainRemoveAccounts() {
+    local core=$1 refs=$2 dir tag user file backupDir failed=false
+    socks5OutboundPaths
+    case "$core" in sing-box) dir=$s5SB ;; xray) dir=$s5XR ;; *) return 1 ;; esac
+    [[ -d "$dir" ]] || return 0
+    backupDir=$(mktemp -d) || return 1
+    while IFS= read -r ref; do
+        [[ -n "$ref" ]] || continue
+        tag=$(jq -r '.inbound_tag // empty' <<<"$ref")
+        user=$(jq -r '.user // empty' <<<"$ref")
+        [[ "$user" == *-chain ]] || continue
+        for file in "$dir"/*.json; do
+            [[ -f "$file" && "$file" != "$dir/config.json" ]] || continue
+            if ! jq -e --arg core "$core" --arg tag "$tag" --arg user "$user" '
+                any(.inbounds[]?; .tag==$tag and
+                  (if $core=="sing-box" then any(.users[]?;(.name // .username // "")==$user)
+                   else any(.settings.clients[]?;(.email // .name // .username // .user // "")==$user) or
+                        any(.settings.users[]?;(.email // .name // .username // .user // "")==$user) or
+                        any(.settings.accounts[]?;(.email // .name // .username // .user // "")==$user) end))' "$file" >/dev/null 2>&1; then
+                continue
+            fi
+            if [[ ! -f "$backupDir/${file##*/}" ]]; then cp -p "$file" "$backupDir/${file##*/}" || { failed=true; break; }; fi
+            if ! jq --arg core "$core" --arg tag "$tag" --arg user "$user" '
+                .inbounds |= map(if .tag==$tag then
+                  if $core=="sing-box" then .users=((.users // [])|map(select((.name // .username // "")!=$user)))
+                  else
+                    if (.settings.clients|type)=="array" then .settings.clients|=map(select((.email // .name // .username // .user // "")!=$user)) else . end |
+                    if (.settings.users|type)=="array" then .settings.users|=map(select((.email // .name // .username // .user // "")!=$user)) else . end |
+                    if (.settings.accounts|type)=="array" then .settings.accounts|=map(select((.email // .name // .username // .user // "")!=$user)) else . end
+                  end
+                else . end)' "$file" >"$file.tmp"; then
+                failed=true
+                break
+            fi
+            if ! chmod 600 "$file.tmp" || ! mv -f "$file.tmp" "$file"; then
+                failed=true
+                break
+            fi
+        done
+        [[ "$failed" == false ]] || break
+    done < <(jq -c '.[]?' <<<"$refs")
+    if [[ "$failed" == true ]]; then
+        for file in "$backupDir/"*; do [[ ! -f "$file" ]] || cp -p "$file" "$dir/${file##*/}" || true; done
+        rm -rf "$backupDir"
+        return 1
+    fi
+    rm -rf "$backupDir"
+}
+
+# Keep the display marker for callers; node subscriptions themselves decide their name from the identity.
 vpngateChainSuffix() {
     vpngatePaths 2>/dev/null || true
     local hasNode=false
@@ -10721,6 +10930,10 @@ vpngateChainSuffix() {
     if [[ "$hasNode" != "true" ]]; then
         return 0
     fi
+    if [[ -f "${vgState:-/etc/v2ray-agent/vpngate/state.json}" ]] &&
+        [[ "$(jq -r '.chain_enabled // false' "${vgState:-/etc/v2ray-agent/vpngate/state.json}" 2>/dev/null)" != true ]]; then
+        return 1
+    fi
     # 隧道或桥接存在即视为链式已配置
     if ip link show "${vgTun:-tunvpngate}" >/dev/null 2>&1; then
         printf '%s' "-VGChain"
@@ -10728,6 +10941,7 @@ vpngateChainSuffix() {
     fi
     local port
     if [[ -f "${vgState:-/etc/v2ray-agent/vpngate/state.json}" ]]; then
+        [[ "$(jq -r '.chain_enabled // false' "${vgState:-/etc/v2ray-agent/vpngate/state.json}" 2>/dev/null)" == true ]] || return 1
         port=$(jq -r '.bridge_port // empty' "${vgState:-/etc/v2ray-agent/vpngate/state.json}" 2>/dev/null)
     fi
     if [[ -n "$port" ]] && ss -ltn 2>/dev/null | awk '{print $4}' | grep -q ":${port}$"; then
@@ -11361,6 +11575,35 @@ vpngateSetupChain() {
     echoContent yellow "3.设为默认出口(第一个节点)"
     echoContent yellow "0.仅添加节点，不创建规则"
     read -r -p "请选择:" routeMode
+    case "$routeMode" in
+    0|1|2|3) ;;
+    *) echoContent red " ---> 路由方式无效，未创建链式身份"; return 1 ;;
+    esac
+
+    # 只给链式出口创建新的认证副本；原用户凭据始终作为直连节点保留。
+    # 0=仅添加出口时不改账号/路由；其余路由模式都只匹配 -chain 副本。
+    local chainOriginalUserRefs='[]' chainCloneData='{}' chainEnabled=true
+    if [[ "$routeMode" == 0 ]]; then
+        chainEnabled=false
+        users='{"user_mode":"selected","user_refs":[]}'
+        tags='[]'
+    else
+        chainCloneData=$(vpngateChainCloneAccounts "$core" "$tags" "$users") || {
+            echoContent red " ---> 无法创建链式专用账号，未修改现有直连账号"
+            return 1
+        }
+        chainOriginalUserRefs=$(jq -c '.original_user_refs' <<<"$chainCloneData") || return 1
+        users=$(jq -c '.chain_users' <<<"$chainCloneData") || return 1
+        tags=$(jq -c '[.user_refs[].inbound_tag] | unique' <<<"$users") || return 1
+        # 修正先前登记的出口元数据，避免普通用户被误判为链式用户。
+        for ((i=0; i<${#finalIds[@]}; i++)); do
+            local chainedNode
+            chainedNode=$(jq -n --arg id "${finalIds[$i]}" --arg name "${finalNames[$i]}" --arg server "127.0.0.1" \
+                --arg core "$core" --argjson port "${finalPorts[$i]}" --argjson tags "$tags" --argjson users "$users" \
+                '{id:$id,name:$name,server:$server,server_port:$port,version:"5",username:"",password:"",inbound_tags:$tags,inbound_core:$core,enabled:true}+$users') || return 1
+            socks5OutboundTransaction socks5OutboundEditNode "$chainedNode" "false" "null" || return 1
+        done
+    fi
 
     case "$routeMode" in
     1)
@@ -11388,7 +11631,10 @@ vpngateSetupChain() {
                 oneTags=$(jq -n --arg t "$oneTag" '[$t]')
                 oneNodeId="${finalIds[$((i % ${#finalIds[@]}))]}"
                 oneRouteId="route-vg-$(date +%s)-$RANDOM-$i"
-                filteredUsers=$(echo "$users" | jq -c --arg tag "$oneTag" 'if .user_mode=="selected" then .user_refs=[.user_refs[]|select(.inbound_tag==$tag)] | if (.user_refs|length)==0 then {user_mode:"all",user_refs:[]} else . end else . end')
+                filteredUsers=$(echo "$users" | jq -c --arg tag "$oneTag" '{user_mode:"selected",user_refs:[.user_refs[]|select(.inbound_tag==$tag)]}')
+                if [[ "$(echo "$filteredUsers" | jq '.user_refs|length')" -eq 0 ]]; then
+                    continue
+                fi
                 oneRoute=$(jq -n --arg id "$oneRouteId" --arg core "$core" --arg node "$oneNodeId" \
                     --argjson tags "$oneTags" --argjson users "$filteredUsers" '
                     {id:$id,core:$core,scope:"all",inbound_tags:$tags,outbound_node:$node,priority:100,enabled:true,domains:[],rule_sets:[],ip_cidrs:[]}+$users')
@@ -11429,9 +11675,25 @@ vpngateSetupChain() {
                 done <<<"$_oldRids"
             fi
         fi
-        socks5OutboundTransaction socks5OutboundSetDefault "$core" "${finalIds[0]}" || true
+        local routeId route
+        routeId="route-vg-$(date +%s)-$RANDOM"
+        route=$(jq -n --arg id "$routeId" --arg core "$core" --arg node "${finalIds[0]}" \
+            --argjson tags "$tags" --argjson users "$users" \
+            '{id:$id,core:$core,scope:"all",inbound_tags:$tags,outbound_node:$node,priority:100,enabled:true,domains:[],rule_sets:[],ip_cidrs:[]}+$users')
+        socks5OutboundTransaction socks5OutboundEditNode "$(jq -n --arg id "${finalIds[0]}" --arg name "${finalNames[0]}" --arg server "127.0.0.1" --arg core "$core" --argjson port "${finalPorts[0]}" --argjson tags "$tags" --argjson users "$users" '{id:$id,name:$name,server:$server,server_port:$port,version:"5",username:"",password:"",inbound_tags:$tags,inbound_core:$core,enabled:true}+$users')" "false" "$route" || return 1
         ;;
     0)
+        # “仅添加节点”必须清除本次 VPNGate 之前可能留下的自动规则，避免状态称未启用但流量仍被路由。
+        if [[ -f "$s5State/routes.json" ]]; then
+            local _oldRids
+            _oldRids=$(jq -r '.routes[] | select(.id|startswith("route-vg-")) | .id' "$s5State/routes.json" 2>/dev/null)
+            if [[ -n "$_oldRids" ]]; then
+                while IFS= read -r _rid; do
+                    [[ -n "$_rid" ]] || continue
+                    socks5OutboundTransaction socks5OutboundDelete route "$_rid" >/dev/null 2>&1 || return 1
+                done <<<"$_oldRids"
+            fi
+        fi
         ;;
     esac
 
@@ -11455,8 +11717,8 @@ vpngateSetupChain() {
             '. + [{slot:$slot,port:($port|tonumber),name:$name,node_id:$id,download_bps:$dl,latency_s:$lat,score:$score,ping_ms:$ping,ip:$ip,country:$country}]')
     done
     jq -n --arg time "$now" --arg core "$core" --argjson count "${#finalIds[@]}" --argjson slots "$slotsJson" \
-        --argjson tags "$tags" --argjson users "$users" --arg mode "multi-chain" \
-        '{mode:$mode,updated_at:$time,core:$core,active_count:$count,slots:$slots,tags:$tags,user_mode:$users.user_mode,user_refs:$users.user_refs,candidate_index:1,candidate_total:'"${#candidates[@]}"'}' > "$vgState"
+        --argjson tags "$tags" --argjson users "$users" --argjson chainOriginal "$chainOriginalUserRefs" --argjson chainEnabled "$chainEnabled" --arg mode "multi-chain" \
+        '{mode:$mode,chain_enabled:$chainEnabled,updated_at:$time,core:$core,active_count:$count,slots:$slots,tags:$tags,user_mode:$users.user_mode,user_refs:$users.user_refs,chain_original_user_refs:$chainOriginal,candidate_index:1,candidate_total:'"${#candidates[@]}"'}' > "$vgState"
     chmod 600 "$vgState"
 
     echoContent green "\n ---> VPNGate多出口链式连接设置完成（${#finalIds[@]} 个出口同时生效）"
@@ -11518,6 +11780,23 @@ vpngateStopAndRemove() {
                 [[ -n "$rid" ]] || continue
                 socks5OutboundTransaction socks5OutboundDelete route "$rid" >/dev/null 2>&1 || true
             done <<<"$rids"
+        fi
+    fi
+
+    local chainCore chainRefs
+    chainCore=$(jq -r '.core // empty' "$vgState" 2>/dev/null)
+    chainRefs=$(jq -c '.user_refs // []' "$vgState" 2>/dev/null)
+    if [[ "$chainCore" == sing-box || "$chainCore" == xray ]] && [[ "$chainRefs" != '[]' ]]; then
+        vpngateChainRemoveAccounts "$chainCore" "$chainRefs" || {
+            echoContent red " ---> 删除链式副本账号失败；保留VPNGate状态以便检查/重试"
+            return 1
+        }
+        if [[ "$chainCore" == sing-box ]]; then
+            handleSingBox stop || return 1
+            handleSingBox start || return 1
+        else
+            handleXray stop || return 1
+            handleXray start || return 1
         fi
     fi
 
@@ -11828,6 +12107,11 @@ vpngateAutoSelectBest() {
     local core=""
     if [[ -f "$vgState" ]] && jq -e '.core' "$vgState" >/dev/null 2>&1; then
         core=$(jq -r '.core // empty' "$vgState" 2>/dev/null)
+        if [[ "$(jq -r '.chain_enabled // false' "$vgState" 2>/dev/null)" != true ]]; then
+            echoContent yellow " ---> 当前仅登记了VPNGate节点，未启用链式路由；跳过自动优选路由更新"
+            rm -f "$filtered" "$lockFile"
+            return 0
+        fi
     fi
     if [[ -z "$core" ]]; then
         if [[ -n "${singBoxConfigPath}" && -f "/etc/v2ray-agent/sing-box/sing-box" ]]; then
@@ -12495,8 +12779,10 @@ vpngateAutoSelectBest() {
     done
 
     jq -n --arg time "$now" --arg core "$core" --argjson count "${#finalIds[@]}" --argjson slots "$slotsJson" --argjson backups "$backupsJson" \
-        --argjson tags "$tags" --argjson users "$users" --arg mode "multi-chain" \
-        '{mode:$mode,updated_at:$time,core:$core,active_count:$count,slots:$slots,backups:$backups,tags:$tags,user_mode:$users.user_mode,user_refs:$users.user_refs}' > "$vgState"
+        --argjson tags "$tags" --argjson users "$users" \
+        --argjson chainOriginal "$(jq -c '.chain_original_user_refs // []' "$vgState" 2>/dev/null)" \
+        --argjson chainEnabled "$(jq -r '.chain_enabled // false' "$vgState" 2>/dev/null)" --arg mode "multi-chain" \
+        '{mode:$mode,chain_enabled:$chainEnabled,updated_at:$time,core:$core,active_count:$count,slots:$slots,backups:$backups,tags:$tags,user_mode:$users.user_mode,user_refs:$users.user_refs,chain_original_user_refs:$chainOriginal}' > "$vgState"
     chmod 600 "$vgState" 2>/dev/null || true
 
     rm -f "$lockFile"
@@ -12984,6 +13270,10 @@ vpngateNodeWatchRun() {
         echoContent yellow " ---> 当前为单出口模式（mode=${mode:-未知}）；节点失效检测/自动补充仅支持多出口槽位模式。"
         return 0
     fi
+    if [[ "$(jq -r '.chain_enabled // false' "$vgState" 2>/dev/null)" != true ]]; then
+        echoContent yellow " ---> 当前仅登记VPNGate节点，未启用链式路由；跳过失效补位任务"
+        return 0
+    fi
     slotCount=$(jq -r '.slots | length' "$vgState" 2>/dev/null)
     [[ "$slotCount" =~ ^[0-9]+$ ]] || slotCount=0
     if (( slotCount == 0 )); then
@@ -13402,8 +13692,10 @@ vpngateNodeWatchRun() {
     done
 
     jq -n --arg time "$now" --arg core "$core" --argjson count "$finalCount" --argjson slots "$slotsJson" --argjson backups "$backupsJson" \
-        --argjson tags "$tags" --argjson users "$users" --arg mode "multi-chain" \
-        '{mode:$mode,updated_at:$time,core:$core,active_count:$count,slots:$slots,backups:$backups,tags:$tags,user_mode:$users.user_mode,user_refs:$users.user_refs}' > "$vgState"
+        --argjson tags "$tags" --argjson users "$users" \
+        --argjson chainOriginal "$(jq -c '.chain_original_user_refs // []' "$vgState" 2>/dev/null)" \
+        --argjson chainEnabled "$(jq -r '.chain_enabled // false' "$vgState" 2>/dev/null)" --arg mode "multi-chain" \
+        '{mode:$mode,chain_enabled:$chainEnabled,updated_at:$time,core:$core,active_count:$count,slots:$slots,backups:$backups,tags:$tags,user_mode:$users.user_mode,user_refs:$users.user_refs,chain_original_user_refs:$chainOriginal}' > "$vgState"
     chmod 600 "$vgState" 2>/dev/null || true
 
     rm -f "$keptIpsFile" "$lockFile"
@@ -13574,14 +13866,8 @@ vpngateAutoMenu() {
 # 当前链式出口是否启用（VPS 直连出口与链式出口可同时存在，直连始终生效）
 vpngateChainActive() {
     vpngatePaths 2>/dev/null || true
-    local mode
-    mode=$(jq -r '.mode // ""' "${vgState:-/etc/v2ray-agent/vpngate/state.json}" 2>/dev/null)
-    if [[ "$mode" == "chain" || "$mode" == "multi-chain" ]]; then
-        return 0
-    fi
-    local suffix
-    suffix=$(vpngateChainSuffix 2>/dev/null || true)
-    [[ -n "$suffix" ]]
+    [[ -f "${vgState:-/etc/v2ray-agent/vpngate/state.json}" ]] || return 1
+    [[ "$(jq -r '.chain_enabled // false' "${vgState:-/etc/v2ray-agent/vpngate/state.json}" 2>/dev/null)" == true ]]
 }
 
 vpngateRoutingMenu() {
@@ -16193,7 +16479,7 @@ viewAccountsByUser() {
     }
     (
         trap 'rm -rf "${tempDir}"' EXIT
-        showAccounts 1 "${accountSelectionKey}" "${tempDir}"
+        showAccounts 1 "${accountSelectionKey}" "${tempDir}" direct
     )
 }
 
@@ -16248,29 +16534,36 @@ showUserSubscriptions() {
         echoContent gold "在线二维码\n"
         echoContent brightGreen "https://api.qrserver.com/v1/create-qr-code/?size=400x400&data=${subscriptionURL}"
     done
-    # 链式出口落地机节点订阅超链接（独立于直连订阅链接的 -VGChain 链接，与 VPS 直连订阅并行展示）
+    # 链式凭据独立于原直连凭据发布；文件内容中的节点名带 -chain。
     if vpngateChainActive; then
-        if [[ ! -s "${publishDir}/default/${emailMd5}-VGChain" ]]; then
-            echoContent yellow "  链式出口已启用，但尚未生成链式出口专用订阅链接（首次请先使用 6.生成/更新订阅）。"
-        else
-            local vgURL="${subscriptionScheme}://${currentDomain}/s/default/${emailMd5}-VGChain"
-            local index
-            index=$((${#availableFormats[@]} + 1))
+        local chainFormat chainTitle chainURL chainIndex=${#availableFormats[@]}
+        for chainFormat in default clashMetaProfiles sing-box; do
+            [[ -s "${publishDir}/${chainFormat}/${emailMd5}-VGChain" ]] || continue
+            case "$chainFormat" in
+            default) chainTitle='链式通用订阅' ;;
+            clashMetaProfiles) chainTitle='链式 Mihomo 订阅' ;;
+            sing-box) chainTitle='链式 sing-box 订阅' ;;
+            esac
+            chainURL="${subscriptionScheme}://${currentDomain}/s/${chainFormat}/${emailMd5}-VGChain"
+            chainIndex=$((chainIndex + 1))
             echo
             echoContent white "=============================================================="
-            printf '\033[95m%02d\033[0m  ' "${index}"
-            echoContent skyBlue "链式出口专用订阅（落地机 = VPNGate 节点）"
-            echoContent gray "节点链接与普通订阅一致；节点经 VPNGate 链式出口落地，与 VPS 直连订阅链接区分。"
+            printf '\033[95m%02d\033[0m  ' "${chainIndex}"
+            echoContent skyBlue "$chainTitle"
+            echoContent gray "仅包含专用 -chain 凭据，普通直连账号与订阅保持不变。"
             echo
             echoContent gold "订阅链接\n"
-            echoContent brightGreen "${vgURL}"
+            echoContent brightGreen "${chainURL}"
             echo
             if [[ "${release}" != "alpine" ]] && command -v qrencode >/dev/null 2>&1; then
-                printf '%s\n' "${vgURL}" | qrencode -s 10 -m 1 -t UTF8
+                printf '%s\n' "${chainURL}" | qrencode -s 10 -m 1 -t UTF8
                 echo
             fi
             echoContent gold "在线二维码\n"
-            echoContent brightGreen "https://api.qrserver.com/v1/create-qr-code/?size=400x400&data=${vgURL}"
+            echoContent brightGreen "https://api.qrserver.com/v1/create-qr-code/?size=400x400&data=${chainURL}"
+        done
+        if [[ ! -s "${publishDir}/default/${emailMd5}-VGChain" && ! -s "${publishDir}/clashMetaProfiles/${emailMd5}-VGChain" && ! -s "${publishDir}/sing-box/${emailMd5}-VGChain" ]]; then
+            echoContent yellow "  当前账号没有可用的链式专用节点。"
         fi
     fi
     echo
@@ -16964,14 +17257,15 @@ subscribe() (
         fi
         echoContent yellow "\n ---> Salt: ${subscribeSalt}"
 
-        rm -rf /etc/v2ray-agent/subscribe_local/default/*
-        rm -rf /etc/v2ray-agent/subscribe_local/clashMeta/*
-        rm -rf /etc/v2ray-agent/subscribe_local/sing-box/*
-        showAccounts >/dev/null || return 1
-        # 链式出口激活时，为落地机=VPNGate 节点的节点生成独立订阅链接（与 VPS 直连订阅区分）
+        local chainLocalRoot=/etc/v2ray-agent/subscribe_local_chain
+        initSubscribeLocalConfig /etc/v2ray-agent/subscribe_local || return 1
+        initSubscribeLocalConfig "$chainLocalRoot" || return 1
+        showAccounts "" "" /etc/v2ray-agent/subscribe_local direct >/dev/null || return 1
+        # 直连账号保留原凭据；链式账号由独立 -chain 凭据生成到单独的订阅目录。
         local chainedExitActive=false
         if vpngateChainActive; then
             chainedExitActive=true
+            showAccounts "" "" "$chainLocalRoot" chain >/dev/null || return 1
         fi
         if [[ -n $(ls /etc/v2ray-agent/subscribe_local/default/) ]]; then
             if [[ -f "/etc/v2ray-agent/subscribe_remote/remoteSubscribeUrl" && -n $(cat "/etc/v2ray-agent/subscribe_remote/remoteSubscribeUrl") ]]; then
@@ -16990,10 +17284,9 @@ subscribe() (
                 emailMd5=$(echo -n "${email}${subscribeSalt}"$'\n' | md5sum | awk '{print $1}')
 
                 cat "/etc/v2ray-agent/subscribe_local/default/${email}" >>"${subscribePublishPath}/default/${emailMd5}" || return 1
-                if [[ "${chainedExitActive}" == "true" ]]; then
-                    # 独立的链式出口落地机订阅文件（链接同源，文件名带 -VGChain 后缀）
-                    : >"${subscribePublishPath}/default/${emailMd5}-VGChain" || return 1
-                    cat "/etc/v2ray-agent/subscribe_local/default/${email}" >>"${subscribePublishPath}/default/${emailMd5}-VGChain" || return 1
+                local chainEmailMd5="${emailMd5}-VGChain"
+                if [[ "${chainedExitActive}" == "true" && -s "${chainLocalRoot}/default/${email}" ]]; then
+                    cat "${chainLocalRoot}/default/${email}" >"${subscribePublishPath}/default/${chainEmailMd5}" || return 1
                 fi
                 if [[ "${updateOtherSubscribeStatus}" == "y" ]]; then
                     updateRemoteSubscribe "${emailMd5}" "${email}" "${subscribePublishPath}"
@@ -17001,9 +17294,9 @@ subscribe() (
                 local base64Result
                 base64Result=$(base64 -w 0 "${subscribePublishPath}/default/${emailMd5}") || return 1
                 echo "${base64Result}" >"${subscribePublishPath}/default/${emailMd5}" || return 1
-                if [[ "${chainedExitActive}" == "true" ]]; then
-                    base64Result=$(base64 -w 0 "${subscribePublishPath}/default/${emailMd5}-VGChain") || return 1
-                    echo "${base64Result}" >"${subscribePublishPath}/default/${emailMd5}-VGChain" || return 1
+                if [[ -s "${subscribePublishPath}/default/${chainEmailMd5}" ]]; then
+                    base64Result=$(base64 -w 0 "${subscribePublishPath}/default/${chainEmailMd5}") || return 1
+                    echo "${base64Result}" >"${subscribePublishPath}/default/${chainEmailMd5}" || return 1
                 fi
                 echoContent yellow "--------------------------------------------------------------"
                 local currentDomain=${currentHost}
@@ -17041,6 +17334,25 @@ subscribe() (
                         "${subscribePublishPath}/sing-box/${emailMd5}_download" >"${subscribePublishPath}/sing-box/${emailMd5}_tmp" &&
                         mv -f "${subscribePublishPath}/sing-box/${emailMd5}_tmp" "${subscribePublishPath}/sing-box/${emailMd5}" || return 1
                     rm -f "${subscribePublishPath}/sing-box/${emailMd5}_download"
+                fi
+                if [[ "${chainedExitActive}" == "true" && -s "${chainLocalRoot}/clashMeta/${email}" ]]; then
+                    cat "${chainLocalRoot}/clashMeta/${email}" >"${subscribePublishPath}/clashMeta/${chainEmailMd5}" || return 1
+                    sed -i '1i\proxies:' "${subscribePublishPath}/clashMeta/${chainEmailMd5}" || return 1
+                    local chainClashURL="${subscribeType}://${currentDomain}/s/clashMeta/${chainEmailMd5}"
+                    clashMetaConfig "${chainClashURL}" "${chainEmailMd5}" "${subscribePublishPath}" || return 1
+                fi
+                if [[ "${chainedExitActive}" == "true" && -s "${chainLocalRoot}/sing-box/${email}" ]]; then
+                    cp "${chainLocalRoot}/sing-box/${email}" "${subscribePublishPath}/sing-box_profiles/${chainEmailMd5}" || return 1
+                    if [[ "${release}" == "alpine" ]]; then
+                        wget -O "${subscribePublishPath}/sing-box/${chainEmailMd5}_download" -q "https://raw.githubusercontent.com/mack-a/v2ray-agent/master/documents/sing-box.json" || return 1
+                    else
+                        wget -O "${subscribePublishPath}/sing-box/${chainEmailMd5}_download" -q "${wgetShowProgressStatus}" "https://raw.githubusercontent.com/mack-a/v2ray-agent/master/documents/sing-box.json" || return 1
+                    fi
+                    jq --slurpfile nodes "${chainLocalRoot}/sing-box/${email}" '
+                      .outbounds |= (map(if has("outbounds") then .outbounds += ($nodes[0] | map(.tag)) else . end) + $nodes[0])' \
+                        "${subscribePublishPath}/sing-box/${chainEmailMd5}_download" >"${subscribePublishPath}/sing-box/${chainEmailMd5}_tmp" &&
+                        mv -f "${subscribePublishPath}/sing-box/${chainEmailMd5}_tmp" "${subscribePublishPath}/sing-box/${chainEmailMd5}" || return 1
+                    rm -f "${subscribePublishPath}/sing-box/${chainEmailMd5}_download"
                 fi
                 if [[ -z "${showStatus}" ]]; then
                     showUserSubscriptions "${email}" "${emailMd5}" "${currentDomain}" "${subscribePublishPath}" "${subscribeType}" || return 1
